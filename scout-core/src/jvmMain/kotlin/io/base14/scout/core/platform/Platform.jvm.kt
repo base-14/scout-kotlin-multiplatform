@@ -28,3 +28,9 @@ actual class ScoutLock actual constructor() {
         }
     }
 }
+
+actual class ThreadFlag actual constructor() {
+    private val flag = ThreadLocal.withInitial { false }
+    actual fun get(): Boolean = flag.get()
+    actual fun set(value: Boolean) = flag.set(value)
+}

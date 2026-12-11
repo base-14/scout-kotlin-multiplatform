@@ -278,6 +278,48 @@ class BeforeSendSimulationTest {
     }
 
     @Test
+    fun theScreenSavedForResurrectionIsFilteredBeforeItIsStored() {
+        val store = InMemoryKeyValueStore()
+        val scout = launch(store) { _, attrs ->
+            attrs.remove("user.email")
+            true
+        }
+        scout.setUser("u1", mapOf("user.email" to "a@b.com"))
+        scout.beginScreen("screen_view", mapOf("marker" to "at-rest", "screen.name" to "Checkout"))
+
+        val saved = store.getString("scout.active_root")!!
+        assertFalse("a@b.com" in saved, "nothing the filter removes is kept on the device: $saved")
+        assertTrue("Checkout" in saved)
+    }
+
+    @Test
+    fun aScreenTheFilterDropsIsNotSavedForResurrection() {
+        val store = InMemoryKeyValueStore()
+        launch(store) { name, _ -> name != "screen_view" }.beginScreen("screen_view", mapOf("marker" to "not-saved"))
+        assertNull(store.getString("scout.active_root"))
+    }
+
+    @Test
+    fun scoutCalledFromInsideTheFilterIsDroppedNotRecursed() {
+        lateinit var scout: ScoutCore
+        scout = launch { name, attrs ->
+            // An app logging through a helper that forwards to Scout.
+            scout.log(ScoutLogLevel.DEBUG, "filtering $name", mapOf("marker" to "reentrant-inner"))
+            scout.emitSpan("inner_span", mapOf("marker" to "reentrant-inner"))
+            attrs["marker"] != "never"
+        }
+        scout.emitSpan("outer", mapOf("marker" to "reentrant"))
+        scout.log(ScoutLogLevel.INFO, "outer log", mapOf("marker" to "reentrant"))
+        scout.forceFlush()
+        sink.awaitSpan("reentrant", "outer")
+        sink.awaitLog("reentrant")
+        sink.settle()
+
+        assertTrue(sink.spans("reentrant-inner").isEmpty(), "emitted from inside the filter: dropped")
+        assertTrue(sink.logs("reentrant-inner").isEmpty())
+    }
+
+    @Test
     fun aFilterThatThrowsDropsTheItem() {
         val scout = launch { _, attrs ->
             check(attrs["boom"] != true) { "app bug" }

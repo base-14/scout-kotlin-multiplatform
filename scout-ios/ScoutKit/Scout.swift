@@ -48,7 +48,8 @@ public enum Scout {
         enabled: Bool = true,
         beforeSend: (@Sendable (_ name: String, _ attributes: inout [String: Any]) -> Bool)? = nil
     ) {
-        ScoutEngine.shared.setBeforeSend(beforeSend: engineBeforeSend(beforeSend))
+        // Only when given, so a filter a host set with ScoutEngine.setBeforeSend is kept.
+        if let filter = engineBeforeSend(beforeSend) { ScoutEngine.shared.setBeforeSend(beforeSend: filter) }
         ScoutEngine.shared.configure(
             serviceName: serviceName,
             endpoint: endpoint,
@@ -133,6 +134,7 @@ public enum Scout {
         case let v as KotlinFloat: return v
         case let v as KotlinDouble: return v
         case let v as String: return v
+        case let v as UInt64 where v > UInt64(Int64.max): return KotlinDouble(value: Double(v))
         // Every Swift number and Bool bridges to NSNumber. Only a real Bool is a CFBoolean,
         // so a 1 stays an integer.
         case let v as NSNumber:
@@ -195,7 +197,8 @@ public enum Scout {
         enabled: Bool = true,
         beforeSend: (@Sendable (_ name: String, _ attributes: inout [String: Any]) -> Bool)? = nil
     ) {
-        ScoutEngine.shared.setBeforeSend(beforeSend: engineBeforeSend(beforeSend))
+        // Only when given, so a filter a host set with ScoutEngine.setBeforeSend is kept.
+        if let filter = engineBeforeSend(beforeSend) { ScoutEngine.shared.setBeforeSend(beforeSend: filter) }
         ScoutEngine.shared.configure(
             serviceName: serviceName,
             endpoint: endpoint,

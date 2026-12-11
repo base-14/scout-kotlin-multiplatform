@@ -22,13 +22,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - **Logs** (`logInfo`, `logError`, … and logs forwarded from Flutter or React Native) are filtered with `name = "log"`. The message is in `attributes["log.message"]` and the severity in `attributes["log.severity"]`, and both can be edited.
   - **Metrics** (gauges and forwarded metrics) are filtered with the metric name. Attributes can be edited; the value can't.
   - **Spans started and ended separately** (HTTP calls, screens) are filtered once, when they end, with every attribute, so attributes added at the end (status code, final URL) are included. Previously they were filtered at start and end attributes went out unfiltered. A dropped screen now still keeps the spans recorded on it in one trace; before, those spans lost their parent.
-  - **A screen resurrected** on the next launch after the app died on it is filtered before it is sent. The filter sees the attribute types the live screen had.
-- **A `beforeSend` that throws now drops the item.** Previously the exception reached the caller.
+  - **A screen** is also filtered when it starts, for the copy kept on the device in case the app dies on it, so nothing the filter removes is stored at rest. If the app dies on that screen, that copy is sent on the next launch; otherwise the live span is sent, filtered when it ends.
+  - **Anything sent to Scout from inside the filter** (e.g. a log through a helper) is dropped, instead of recursing until the stack overflows.
+- **A `beforeSend` that throws an `Exception` now drops the item.** Previously the exception reached the caller.
 - **For Android and scout-kmp apps that already use `beforeSend`:**
   - `beginSpan` / `beginScreen` no longer return `null` for an item your filter drops, because the filter now runs when the span ends.
   - A first-party HTTP call your filter drops has already sent its `traceparent` header, so your backend's spans for it point to a parent that never arrives.
   - The filter now sees HTTP spans with their end attributes, such as `http.response.status_code` (an `Int` on Android; a string on iOS).
-  - The screen saved for resurrection (and its name, used as `screen.name` on a crash from that screen) is stored before filtering, like a saved crash report. Filter `screen.name` on every item to hide a screen name; dropping `screen_view` alone doesn't.
+  - Dropping `screen_view` doesn't hide a screen's name: every span and crash report on that screen also has `screen.name`. Filter `screen.name` on every item to hide it.
 
 ## 2026-11-13 — scout-core 0.1.12 · scout-android 0.1.13 · scout-ios 0.1.13 · scout-kmp 0.1.15
 

@@ -84,6 +84,8 @@ final class BeforeSendBridgeTests: XCTestCase {
             enableLifecycleTracking: false,
             enableStartupTracking: false,
             beforeSend: { name, attributes in
+                // Scout called from inside the filter is dropped, not filtered again forever.
+                Scout.logDebug("from inside the filter")
                 seen.lock.lock()
                 seen.calls.append((name, attributes[ScoutBeforeSend.shared.LOG_MESSAGE] as? String))
                 seen.lock.unlock()
@@ -95,6 +97,7 @@ final class BeforeSendBridgeTests: XCTestCase {
         seen.lock.lock()
         defer { seen.lock.unlock() }
         XCTAssertTrue(seen.calls.contains { $0.0 == "log" && $0.1 == "hello from swift" }, "\(seen.calls)")
+        XCTAssertFalse(seen.calls.contains { $0.1 == "from inside the filter" }, "\(seen.calls)")
     }
 
     func testTheLogMessageCanBeEdited() {

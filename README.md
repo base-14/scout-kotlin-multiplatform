@@ -172,8 +172,10 @@ Scout.start(serviceName: "my-app", endpoint: "…", beforeSend: { name, attribut
 `Scout.startBridge` (React Native and Flutter hosts) takes the same `beforeSend:`.
 
 - **Every signal, once.** Spans, logs and metrics, including ones forwarded from Flutter or React
-  Native, crash reports replayed on the next launch, and a screen resurrected after the app died on
-  it. Each item is filtered exactly once.
+  Native and crash reports replayed on the next launch. Each item sent is filtered exactly once.
+- **A screen is filtered twice.** When it starts, for the copy kept on the device in case the app
+  dies on it (resurrected and sent on the next launch), so nothing your filter removes is stored at
+  rest. When it ends, for the live span. Only one of the two is ever sent.
 - **Spans are filtered when they end**, with every attribute they will be exported with. For an
   HTTP call or a screen, that includes attributes added at the end, such as the status code. A
   dropped screen still keeps the spans recorded on it in one trace; only the screen span is missing.
@@ -188,7 +190,7 @@ Scout.start(serviceName: "my-app", endpoint: "…", beforeSend: { name, attribut
   and a log attribute of your own with either name is replaced by them.
 - **A metric's value** can't be changed, only its attributes.
 - **It runs on any thread**, so keep it fast and thread-safe. A filter that throws drops the item.
-  Don't call Scout from inside it: a log from the filter is filtered again, endlessly.
+  Anything sent to Scout from inside it (for example a log through a helper) is dropped.
 - **Swift:** strings, booleans and numbers you set keep their type (integer types as integers,
   `Float` and `Double` as doubles). Anything else, such as an array, is sent as its description.
   The closure is `@Sendable`, since it runs on any thread.

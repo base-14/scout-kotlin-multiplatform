@@ -15,6 +15,7 @@ import io.base14.scout.core.identity.Identity
 import io.base14.scout.core.internal.putAny
 import io.base14.scout.core.platform.KeyValueStore
 import io.base14.scout.core.platform.ScoutLock
+import io.base14.scout.core.platform.ThreadFlag
 import io.base14.scout.core.platform.epochMillis
 import io.base14.scout.core.platform.epochNanos
 import io.base14.scout.core.platform.isoUtc
@@ -394,15 +395,28 @@ class ScoutCore(
     /**
      * Runs [ScoutConfig.beforeSend] on one span, log or metric, which it may
      * edit in place. False drops it. So does a filter that throws: an app bug
-     * must not let out data the filter was written to stop.
+     * must not let out data the filter was written to stop. Anything the
+     * filter itself sends to Scout (e.g. a log through a helper) is dropped
+     * rather than filtered, which would recurse until the stack overflows.
      */
     private fun passesBeforeSend(name: String, attributes: MutableMap<String, Any>): Boolean {
         val filter = config.beforeSend ?: return true
-        return runCatching { filter(name, attributes) }.getOrElse {
-            if (config.debugLogging) println("SCOUTDBG beforeSend threw on $name, dropped: $it")
+        if (inBeforeSend.get()) {
+            if (config.debugLogging) println("SCOUTDBG $name sent from inside beforeSend, dropped")
+            return false
+        }
+        inBeforeSend.set(true)
+        return try {
+            filter(name, attributes)
+        } catch (e: Exception) {
+            if (config.debugLogging) println("SCOUTDBG beforeSend threw on $name, dropped: $e")
             false
+        } finally {
+            inBeforeSend.set(false)
         }
     }
+
+    private val inBeforeSend = ThreadFlag()
 
     /**
      * A span started now and ended later. Its attributes are held until [end],
@@ -473,8 +487,15 @@ class ScoutCore(
         val all = commonAttributes(sampled).apply { putAll(attributes) }
         val span = tracer.startSpan(name, parentContext = null, startTimestamp = startNanos)
         currentRootContext = otel.context.root().storeSpan(span)
-        // Unfiltered, like a persisted crash: beforeSend runs if it is resurrected.
-        persistActiveRoot(span.spanContext.traceId, span.spanContext.spanId, name, all, startNanos)
+        // The copy kept on the device in case the app dies on this screen is
+        // filtered now, so nothing the filter removes is stored at rest. The
+        // live span is filtered again when it ends; only one of them is sent.
+        val saved = LinkedHashMap(all)
+        if (passesBeforeSend(name, saved)) {
+            persistActiveRoot(span.spanContext.traceId, span.spanContext.spanId, name, saved, startNanos)
+        } else {
+            clearActiveRoot()
+        }
         return ScoutSpan(span, sampled, name, all, isRoot = true)
     }
 
@@ -875,34 +896,11 @@ class ScoutCore(
         val name: String,
         val startNanos: Long,
         val attrs: Map<String, String>,
-        /** Non-string attribute types, so beforeSend sees a resurrected root as it saw the live one. */
-        val types: Map<String, String> = emptyMap(),
-    ) {
-        fun typedAttrs(): LinkedHashMap<String, Any> {
-            val out = LinkedHashMap<String, Any>()
-            for ((k, v) in attrs) {
-                out[k] = when (types[k]) {
-                    TYPE_BOOLEAN -> v.toBooleanStrictOrNull() ?: v
-                    TYPE_LONG -> v.toLongOrNull() ?: v
-                    TYPE_DOUBLE -> v.toDoubleOrNull() ?: v
-                    else -> v
-                }
-            }
-            return out
-        }
-    }
+    )
 
     private fun persistActiveRoot(traceId: String, spanId: String, name: String, attrs: Map<String, Any>, startNanos: Long) {
         runCatching {
-            val types = LinkedHashMap<String, String>()
-            for ((k, v) in attrs) {
-                when (v) {
-                    is Boolean -> types[k] = TYPE_BOOLEAN
-                    is Byte, is Short, is Int, is Long -> types[k] = TYPE_LONG
-                    is Float, is Double -> types[k] = TYPE_DOUBLE
-                }
-            }
-            val snap = RootSnapshot(traceId, spanId, name, startNanos, attrs.mapValues { it.value.toString() }, types)
+            val snap = RootSnapshot(traceId, spanId, name, startNanos, attrs.mapValues { it.value.toString() })
             store.putString(KEY_ACTIVE_ROOT, crashJson.encodeToString(RootSnapshot.serializer(), snap))
         }
     }
@@ -922,9 +920,7 @@ class ScoutCore(
         val raw = store.getString(KEY_ACTIVE_ROOT) ?: return
         store.remove(KEY_ACTIVE_ROOT)
         val snap = runCatching { crashJson.decodeFromString(RootSnapshot.serializer(), raw) }.getOrNull() ?: return
-        val attrs = snap.typedAttrs()
-        attrs["scout.resurrected"] = "true"
-        if (!passesBeforeSend(snap.name, attrs)) return
+        // Already filtered when it was saved (see beginScreen).
         val body = OtlpJsonSerializer.serializeRaw(
             resourceAttrs = resourceAttrs + (ScoutResourceAttributes.SERVICE_NAME to config.serviceName),
             scopeName = SCOUT_SCOPE_NAME,
@@ -932,7 +928,7 @@ class ScoutCore(
             traceId = snap.traceId,
             spanId = snap.spanId,
             name = snap.name,
-            attributes = attrs.mapValues { it.value.toString() },
+            attributes = snap.attrs + ("scout.resurrected" to "true"),
             startNanos = snap.startNanos,
             endNanos = epochNanos(),
             statusMessage = "resurrected: app terminated while on screen",
@@ -1074,9 +1070,6 @@ class ScoutCore(
         const val KEY_CRASH_EPOCH_MILLIS = "scout.crash_epoch_millis"
         const val REPORTED_CRASH_LIMIT = 50
         const val KEY_DISABLED_SINCE = "scout.disabled_since"
-        const val TYPE_BOOLEAN = "boolean"
-        const val TYPE_LONG = "long"
-        const val TYPE_DOUBLE = "double"
 
         /** Session and identity keys a forwarded log may not override. */
         val OWNER_LOG_KEYS = setOf(

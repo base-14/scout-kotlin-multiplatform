@@ -52,14 +52,16 @@ data class ScoutConfig(
     /**
      * Last look at every span, log and metric before it is exported. Edit
      * `attributes` in place to change what is sent, or return `false` to drop
-     * it. Runs once per item, on any thread, with every attribute it will be
+     * it. Runs once per item sent, on any thread, with every attribute it will be
      * exported with: a span started and ended separately (an HTTP call, a
      * screen) is filtered when it ends, so attributes added at end are
      * included. A dropped screen still keeps the spans recorded on it in one
      * trace. `name` is the span or metric name, or [ScoutBeforeSend.LOG] for a
      * log, whose message and severity are in `attributes` under
      * [ScoutBeforeSend.LOG_MESSAGE] and [ScoutBeforeSend.LOG_SEVERITY] and can
-     * be edited there. A filter that throws drops the item.
+     * be edited there. A filter that throws drops the item, and anything sent
+     * to Scout from inside the filter is dropped. A screen is also filtered when
+     * it starts, for the copy kept on the device in case the app dies on it.
      */
     val beforeSend: ((name: String, attributes: MutableMap<String, Any>) -> Boolean)? = null,
 
