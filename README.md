@@ -145,7 +145,9 @@ ScoutConfig(
     endpoint = "…",
     beforeSend = { name, attributes ->
         attributes.remove("user.email")
-        (attributes["url.full"] as? String)?.let { attributes["url.full"] = it.substringBefore("?") }
+        (attributes[ScoutAttributes.URL_FULL] as? String)?.let {
+            attributes[ScoutAttributes.URL_FULL] = it.substringBefore("?")
+        }
         if (name == ScoutBeforeSend.LOG) {
             val message = attributes[ScoutBeforeSend.LOG_MESSAGE].toString()
             attributes[ScoutBeforeSend.LOG_MESSAGE] = message.replace(Regex("\\S+@\\S+"), "<email>")
@@ -158,11 +160,11 @@ ScoutConfig(
 ```swift
 Scout.start(serviceName: "my-app", endpoint: "…", beforeSend: { name, attributes in
     attributes["user.email"] = nil
-    if let url = attributes["url.full"] as? String {
-        attributes["url.full"] = String(url.prefix { $0 != "?" })
+    if let url = attributes[Scout.Attributes.urlFull] as? String {
+        attributes[Scout.Attributes.urlFull] = String(url.prefix { $0 != "?" })
     }
-    if name == "log", let message = attributes["log.message"] as? String {
-        attributes["log.message"] = message.replacingOccurrences(
+    if name == Scout.BeforeSend.log, let message = attributes[Scout.BeforeSend.logMessage] as? String {
+        attributes[Scout.BeforeSend.logMessage] = message.replacingOccurrences(
             of: #"\S+@\S+"#, with: "<email>", options: .regularExpression)
     }
     return name != "kyc_upload" // false drops it
@@ -170,6 +172,10 @@ Scout.start(serviceName: "my-app", endpoint: "…", beforeSend: { name, attribut
 ```
 
 `Scout.startBridge` (React Native and Flutter hosts) takes the same `beforeSend:`.
+
+The SDK's keys have constants: `ScoutAttributes`, `ScoutSpans` and `ScoutBeforeSend` in Kotlin, and
+`Scout.Attributes`, `Scout.Spans` and `Scout.BeforeSend` in Swift (`URL_FULL` becomes `urlFull`).
+Keys your app adds itself, such as `user.email`, are plain strings.
 
 - **Every signal, once.** Spans, logs and metrics, including ones forwarded from Flutter or React
   Native and crash reports replayed on the next launch. Each item sent is filtered exactly once.

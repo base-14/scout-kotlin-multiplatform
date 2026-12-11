@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ### Added
 - **`beforeSend` on iOS.** A Swift app can pass `beforeSend:` to `Scout.start(…)` (or `Scout.startBridge(…)`) to edit or drop data before it is sent. Before this, the filter existed only for apps that build a `ScoutConfig` (Android and scout-kmp). Attached layers on iOS can call `ScoutEngine.setBeforeSend` before `configure`.
 - **`ScoutBeforeSend`** constants for what the filter sees for a log: `LOG`, `LOG_MESSAGE`, `LOG_SEVERITY`.
+- **Key constants for Swift apps:** `Scout.Attributes`, `Scout.Spans` and `Scout.BeforeSend` (e.g. `Scout.Attributes.urlFull`, `Scout.BeforeSend.logMessage`). The Kotlin `ScoutAttributes`, `ScoutSpans` and `ScoutBeforeSend` can't be seen from an app that imports only ScoutKit, so filters had to type the keys as strings.
 
 ### Changed
 - **`beforeSend` now runs on every signal.** Before this, it ran only on spans, when they started. Now:
