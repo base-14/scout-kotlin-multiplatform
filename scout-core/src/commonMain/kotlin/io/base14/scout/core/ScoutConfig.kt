@@ -49,6 +49,20 @@ data class ScoutConfig(
 
     val role: ScoutRole = ScoutRole.AUTO,
 
+    /**
+     * Last look at every span, log and metric before it is exported. Edit
+     * `attributes` in place to change what is sent, or return `false` to drop
+     * it. Runs once per item sent, on any thread, with every attribute it will be
+     * exported with: a span started and ended separately (an HTTP call, a
+     * screen) is filtered when it ends, so attributes added at end are
+     * included. A dropped screen still keeps the spans recorded on it in one
+     * trace. `name` is the span or metric name, or [ScoutBeforeSend.LOG] for a
+     * log, whose message and severity are in `attributes` under
+     * [ScoutBeforeSend.LOG_MESSAGE] and [ScoutBeforeSend.LOG_SEVERITY] and can
+     * be edited there. A filter that throws drops the item, and anything sent
+     * to Scout from inside the filter is dropped. A screen is also filtered when
+     * it starts, for the copy kept on the device in case the app dies on it.
+     */
     val beforeSend: ((name: String, attributes: MutableMap<String, Any>) -> Boolean)? = null,
 
     val debugLogging: Boolean = false,
@@ -85,3 +99,15 @@ data class ScoutConfig(
 }
 
 enum class ScoutRole { AUTO, OWNER, ATTACHED }
+
+/** What [ScoutConfig.beforeSend] sees for a log. */
+object ScoutBeforeSend {
+    /** The `name` a log is filtered under. */
+    const val LOG = "log"
+
+    /** The log message. Edit it to change what is sent; it is not exported as an attribute. */
+    const val LOG_MESSAGE = "log.message"
+
+    /** The log severity: DEBUG, INFO, WARN (or WARNING) or ERROR. Other values are ignored. */
+    const val LOG_SEVERITY = "log.severity"
+}

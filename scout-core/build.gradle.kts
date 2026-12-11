@@ -128,3 +128,8 @@ val generateScoutBuildInfo by tasks.registering {
 kotlin.sourceSets.named("commonMain").configure {
     kotlin.srcDir(generateScoutBuildInfo)
 }
+
+// SwiftKeysSyncTest reads ScoutKit's copy of the key constants, so a Swift-only edit must rerun it.
+tasks.named<Test>("jvmTest") {
+    inputs.file(rootProject.file("scout-ios/ScoutKit/Scout+Keys.swift")).withPropertyName("swiftKeys")
+}

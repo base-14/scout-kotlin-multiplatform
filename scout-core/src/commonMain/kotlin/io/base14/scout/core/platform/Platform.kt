@@ -14,6 +14,12 @@ expect class ScoutLock() {
     fun <T> withLock(block: () -> T): T
 }
 
+/** A flag with its own value on each thread. */
+expect class ThreadFlag() {
+    fun get(): Boolean
+    fun set(value: Boolean)
+}
+
 interface KeyValueStore {
     fun getString(key: String): String?
     fun putString(key: String, value: String)
