@@ -45,8 +45,13 @@ public enum Scout {
         maxOfflineStorageMb: Int = 5,
         debugLogging: Bool = false,
         userSampling: Bool? = nil,
-        enabled: Bool = true
+        enabled: Bool = true,
+        beforeSend: ((_ name: String, _ attributes: inout [String: Any]) -> Bool)? = nil
     ) {
+        ScoutEngine.shared.setBeforeSend(beforeSend: beforeSend.map { filter in
+            let bridged = engineFilter(filter)
+            return { name, attributes in KotlinBoolean(value: bridged(name, attributes)) }
+        })
         ScoutEngine.shared.configure(
             serviceName: serviceName,
             endpoint: endpoint,
@@ -92,6 +97,45 @@ public enum Scout {
 
         if enableAnrTracking {
             AppHangWatchdog.shared.start(thresholdMs: anrThresholdMs)
+        }
+    }
+
+    /// Runs a Swift `beforeSend` on the engine's attribute dictionary and writes its edits back.
+    /// Values the engine put in come back unchanged; Swift numbers and booleans become their
+    /// Kotlin types so they keep their type on export.
+    static func engineFilter(
+        _ filter: @escaping (String, inout [String: Any]) -> Bool
+    ) -> (String, NSMutableDictionary) -> Bool {
+        return { name, attributes in
+            var copy: [String: Any] = [:]
+            for (key, value) in attributes {
+                if let key = key as? String { copy[key] = value }
+            }
+            let original = NSDictionary(dictionary: attributes)
+            let keep = filter(name, &copy)
+            attributes.removeAllObjects()
+            for (key, value) in copy {
+                if let old = original[key], (old as AnyObject) === (value as AnyObject) {
+                    attributes[key] = old
+                } else {
+                    attributes[key] = engineValue(value)
+                }
+            }
+            return keep
+        }
+    }
+
+    private static func engineValue(_ value: Any) -> Any {
+        switch value {
+        case let v as KotlinBoolean: return v
+        case let v as KotlinLong: return v
+        case let v as KotlinDouble: return v
+        case let v as String: return v
+        case let v as Bool: return KotlinBoolean(value: v)
+        case let v as Int: return KotlinLong(value: Int64(v))
+        case let v as Int64: return KotlinLong(value: v)
+        case let v as Double: return KotlinDouble(value: v)
+        default: return "\(value)"
         }
     }
 

@@ -26,6 +26,17 @@ object ScoutEngine {
     /** A [setEnabled] call made before [initialize]; it wins over `ScoutConfig.enabled`. */
     private val pendingEnabled = PendingEnabled()
 
+    private var pendingBeforeSend: ((String, MutableMap<String, Any>) -> Boolean)? = null
+
+    /**
+     * The `ScoutConfig.beforeSend` filter for the next [configure]. Its own
+     * call rather than a `configure` parameter, so existing callers of that
+     * full argument list keep compiling. No effect once initialized.
+     */
+    fun setBeforeSend(beforeSend: ((String, MutableMap<String, Any>) -> Boolean)?) {
+        pendingBeforeSend = beforeSend
+    }
+
     // The collector endpoint, exposed so HTTP instrumentation can skip the SDK's own
     // telemetry uploads (otherwise every export is captured as a new http.request → loop).
     var collectorEndpoint: String = ""
@@ -134,7 +145,9 @@ object ScoutEngine {
 
     fun initialize(config: ScoutConfig) {
         if (core != null) return
-        val effective = pendingEnabled.applyTo(config)
+        val effective = pendingEnabled.applyTo(config).let { c ->
+            pendingBeforeSend?.let { c.copy(beforeSend = it) } ?: c
+        }
         if (effective.enableCrashTracking) IosCrashReporter.install()
         collectorEndpoint = effective.endpoint
         val created = ScoutCore(

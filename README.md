@@ -133,6 +133,52 @@ From `commonMain` (scout-kmp): `ScoutConfig(enabled = …)`, `Scout.setEnabled(�
   process takes its own `enabled` from its own config; it is not propagated across processes yet.
   The WebView bridge does not follow it yet either.
 
+## Filtering data before it's sent
+
+`beforeSend` is your app's last look at every span, log and metric before it leaves the device.
+Edit `attributes` in place to change what is sent, or return `false` to drop the item. The SDK adds
+no rules of its own: what you filter is up to your app.
+
+```kotlin
+ScoutConfig(
+    serviceName = "my-app",
+    endpoint = "…",
+    beforeSend = { name, attributes ->
+        attributes.remove("user.email")
+        (attributes["url.full"] as? String)?.let { attributes["url.full"] = it.substringBefore("?") }
+        if (name == ScoutBeforeSend.LOG) {
+            val message = attributes[ScoutBeforeSend.LOG_MESSAGE].toString()
+            attributes[ScoutBeforeSend.LOG_MESSAGE] = message.replace(Regex("\\S+@\\S+"), "<email>")
+        }
+        name != "kyc_upload" // false drops it
+    },
+)
+```
+
+```swift
+Scout.start(serviceName: "my-app", endpoint: "…", beforeSend: { name, attributes in
+    attributes["user.email"] = nil
+    if let url = attributes["url.full"] as? String {
+        attributes["url.full"] = String(url.prefix { $0 != "?" })
+    }
+    return name != "kyc_upload" // false drops it
+})
+```
+
+- **Every signal, once.** Spans, logs and metrics, including ones forwarded from Flutter or React
+  Native, crash reports replayed on the next launch, and a screen resurrected after the app died on
+  it. Each item is filtered exactly once.
+- **Spans are filtered when they end**, with every attribute they will be exported with. For an
+  HTTP call or a screen, that includes attributes added at the end, such as the status code. A
+  dropped screen still keeps the spans recorded on it in one trace; only the screen span is missing.
+- **`name`** is the span or metric name. For a log it is `"log"` (`ScoutBeforeSend.LOG`). The
+  message is in `attributes["log.message"]` and the severity in `attributes["log.severity"]`, and
+  both can be edited. They are not exported as attributes.
+- **A metric's value** can't be changed, only its attributes.
+- **It runs on any thread**, so keep it fast and thread-safe. A filter that throws drops the item.
+- **Swift:** values you set are sent as strings, integers, doubles or booleans. Anything else is
+  sent as its description.
+
 ## Modules
 
 | Module | What |
