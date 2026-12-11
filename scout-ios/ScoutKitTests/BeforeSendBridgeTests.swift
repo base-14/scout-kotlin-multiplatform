@@ -69,7 +69,7 @@ final class BeforeSendBridgeTests: XCTestCase {
 
     // Starts the process-wide engine, so it stays out of the way of the live smoke test.
     func testStartHandsTheFilterToTheEngine() throws {
-        try XCTSkipIf(ProcessInfo.processInfo.environment["SCOUT_TEST_TOKEN"] != nil, "the live smoke test owns the engine")
+        try XCTSkipIf(ScoutSmokeTests.isLive, "the live smoke test owns the engine")
         final class Seen { let lock = NSLock(); var calls: [(String, String?)] = [] }
         let seen = Seen()
         Scout.start(

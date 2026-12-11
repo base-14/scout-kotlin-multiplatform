@@ -22,7 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - **Logs** (`logInfo`, `logError`, … and logs forwarded from Flutter or React Native) are filtered with `name = "log"`. The message is in `attributes["log.message"]` and the severity in `attributes["log.severity"]`, and both can be edited.
   - **Metrics** (gauges and forwarded metrics) are filtered with the metric name. Attributes can be edited; the value can't.
   - **Spans started and ended separately** (HTTP calls, screens) are filtered once, when they end, with every attribute, so attributes added at the end (status code, final URL) are included. Previously they were filtered at start and end attributes went out unfiltered. A dropped screen now still keeps the spans recorded on it in one trace; before, those spans lost their parent.
-  - **A screen resurrected** on the next launch after the app died on it is filtered before it is sent, with the attribute types the live screen had.
+  - **A screen resurrected** on the next launch after the app died on it is filtered before it is sent. The filter sees the attribute types the live screen had.
 - **A `beforeSend` that throws now drops the item.** Previously the exception reached the caller.
 - **For Android and scout-kmp apps that already use `beforeSend`:**
   - `beginSpan` / `beginScreen` no longer return `null` for an item your filter drops, because the filter now runs when the span ends.

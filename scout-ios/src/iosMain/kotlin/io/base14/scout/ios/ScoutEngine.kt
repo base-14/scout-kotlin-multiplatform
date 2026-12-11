@@ -31,7 +31,8 @@ object ScoutEngine {
     /**
      * The `ScoutConfig.beforeSend` filter for the next [configure]. Its own
      * call rather than a `configure` parameter, so existing callers of that
-     * full argument list keep compiling. No effect once initialized.
+     * full argument list keep compiling. No effect once initialized. `Scout.start`
+     * and `Scout.startBridge` call it too, so a host's own call must come after them.
      */
     fun setBeforeSend(beforeSend: ((String, MutableMap<String, Any>) -> Boolean)?) {
         if (core?.config?.debugLogging == true) println("SCOUTDBG setBeforeSend after initialize: ignored")

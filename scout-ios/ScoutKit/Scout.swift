@@ -46,7 +46,7 @@ public enum Scout {
         debugLogging: Bool = false,
         userSampling: Bool? = nil,
         enabled: Bool = true,
-        beforeSend: ((_ name: String, _ attributes: inout [String: Any]) -> Bool)? = nil
+        beforeSend: (@Sendable (_ name: String, _ attributes: inout [String: Any]) -> Bool)? = nil
     ) {
         ScoutEngine.shared.setBeforeSend(beforeSend: engineBeforeSend(beforeSend))
         ScoutEngine.shared.configure(
@@ -101,7 +101,7 @@ public enum Scout {
     /// Values the engine put in come back unchanged; Swift numbers and booleans become their
     /// Kotlin types so they keep their type on export.
     static func engineFilter(
-        _ filter: @escaping (String, inout [String: Any]) -> Bool
+        _ filter: @escaping @Sendable (String, inout [String: Any]) -> Bool
     ) -> (String, NSMutableDictionary) -> Bool {
         return { name, attributes in
             var copy: [String: Any] = [:]
@@ -144,7 +144,7 @@ public enum Scout {
     }
 
     private static func engineBeforeSend(
-        _ beforeSend: ((String, inout [String: Any]) -> Bool)?
+        _ beforeSend: (@Sendable (String, inout [String: Any]) -> Bool)?
     ) -> ((String, KotlinMutableDictionary<NSString, AnyObject>) -> KotlinBoolean)? {
         return beforeSend.map { filter in
             let bridged = engineFilter(filter)
@@ -193,7 +193,7 @@ public enum Scout {
         debugLogging: Bool = false,
         userSampling: Bool? = nil,
         enabled: Bool = true,
-        beforeSend: ((_ name: String, _ attributes: inout [String: Any]) -> Bool)? = nil
+        beforeSend: (@Sendable (_ name: String, _ attributes: inout [String: Any]) -> Bool)? = nil
     ) {
         ScoutEngine.shared.setBeforeSend(beforeSend: engineBeforeSend(beforeSend))
         ScoutEngine.shared.configure(

@@ -98,6 +98,24 @@ class BeforeSendSimulationTest {
     }
 
     @Test
+    fun endingASpanTwiceFiltersAndExportsItOnce() {
+        val calls = CopyOnWriteArrayList<String>()
+        val scout = launch { name, attrs ->
+            if (attrs["marker"] == "twice") calls += name
+            true
+        }
+        val span = scout.beginSpan("http.request", mapOf("marker" to "twice"))!!
+        span.end(attributes = mapOf("http.response.status_code" to 200))
+        span.end(attributes = mapOf("http.response.status_code" to 500))
+        scout.forceFlush()
+        sink.awaitSpan("twice", "http.request")
+        sink.settle()
+
+        assertEquals(listOf("http.request"), calls.toList())
+        assertEquals(listOf("200"), sink.spans("twice", "http.request").map { it["http.response.status_code"] })
+    }
+
+    @Test
     fun aDroppedSpanIsNotExportedFromTheOfflineBufferEither() {
         val scout = launch(offline = true) { _, attrs -> attrs["drop"] != true }
         scout.beginSpan("http.request", mapOf("marker" to "offline"))!!.end(attributes = mapOf("drop" to true))

@@ -898,7 +898,7 @@ class ScoutCore(
             for ((k, v) in attrs) {
                 when (v) {
                     is Boolean -> types[k] = TYPE_BOOLEAN
-                    is Int, is Long -> types[k] = TYPE_LONG
+                    is Byte, is Short, is Int, is Long -> types[k] = TYPE_LONG
                     is Float, is Double -> types[k] = TYPE_DOUBLE
                 }
             }

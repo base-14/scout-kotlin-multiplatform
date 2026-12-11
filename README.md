@@ -184,12 +184,14 @@ Scout.start(serviceName: "my-app", endpoint: "…", beforeSend: { name, attribut
   only on `screen_view`.
 - **`name`** is the span or metric name. For a log it is `"log"` (`ScoutBeforeSend.LOG`). The
   message is in `attributes["log.message"]` and the severity in `attributes["log.severity"]`, and
-  both can be edited. They are not exported as attributes.
+  both can be edited. They are not exported as attributes. Removing the message sends an empty one,
+  and a log attribute of your own with either name is replaced by them.
 - **A metric's value** can't be changed, only its attributes.
 - **It runs on any thread**, so keep it fast and thread-safe. A filter that throws drops the item.
   Don't call Scout from inside it: a log from the filter is filtered again, endlessly.
-- **Swift:** strings, booleans and numbers you set keep their type (whole numbers as integers,
-  others as doubles). Anything else, such as an array, is sent as its description.
+- **Swift:** strings, booleans and numbers you set keep their type (integer types as integers,
+  `Float` and `Double` as doubles). Anything else, such as an array, is sent as its description.
+  The closure is `@Sendable`, since it runs on any thread.
 
 ## Modules
 
