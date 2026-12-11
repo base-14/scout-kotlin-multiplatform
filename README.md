@@ -175,7 +175,9 @@ Scout.start(serviceName: "my-app", endpoint: "…", beforeSend: { name, attribut
   Native and crash reports replayed on the next launch. Each item sent is filtered exactly once.
 - **A screen is filtered twice.** When it starts, for the copy kept on the device in case the app
   dies on it (resurrected and sent on the next launch), so nothing your filter removes is stored at
-  rest. When it ends, for the live span. Only one of the two is ever sent.
+  rest. When it ends, for the live span. Only one of the two is ever sent. The saved copy is
+  filtered on the attributes the screen starts with, so a rule that depends on end attributes
+  doesn't apply to it.
 - **Spans are filtered when they end**, with every attribute they will be exported with. For an
   HTTP call or a screen, that includes attributes added at the end, such as the status code. A
   dropped screen still keeps the spans recorded on it in one trace; only the screen span is missing.

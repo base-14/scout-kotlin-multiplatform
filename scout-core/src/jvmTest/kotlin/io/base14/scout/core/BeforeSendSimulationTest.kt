@@ -225,7 +225,7 @@ class BeforeSendSimulationTest {
     }
 
     @Test
-    fun aResurrectedScreenGoesThroughTheFilter() {
+    fun aResurrectedScreenIsSentAsFilteredWhenSaved() {
         val store = InMemoryKeyValueStore()
         val filter: (String, MutableMap<String, Any>) -> Boolean = { _, attrs ->
             attrs.remove("user.email")
@@ -257,7 +257,7 @@ class BeforeSendSimulationTest {
     }
 
     @Test
-    fun aResurrectedScreenKeepsItsAttributeTypesForTheFilter() {
+    fun theSavedScreenIsFilteredWithItsLiveAttributeTypes() {
         val store = InMemoryKeyValueStore()
         val types = CopyOnWriteArrayList<String>()
         val filter: (String, MutableMap<String, Any>) -> Boolean = { _, attrs ->
