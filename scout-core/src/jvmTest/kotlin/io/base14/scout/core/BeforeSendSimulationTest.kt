@@ -123,8 +123,8 @@ class BeforeSendSimulationTest {
         val taps = sink.spans("screen", "user_interaction")
         assertEquals(2, taps.size)
         assertEquals(1, taps.map { it["@traceId"] }.toSet().size, "both taps share the screen's trace: $taps")
-        assertEquals(1, taps.map { it["@parentSpanId"] }.toSet().size, "both taps keep the screen as parent: $taps")
-        assertTrue(taps.all { it["@parentSpanId"] != null })
+        val screenSpanId = screen.traceparent.split("-")[2]
+        assertTrue(taps.all { it["@parentSpanId"] == screenSpanId }, "both taps keep the screen as parent: $taps")
     }
 
     @Test
@@ -236,6 +236,27 @@ class BeforeSendSimulationTest {
         sink.awaitSpan("resurrect-drop", "probe")
         sink.settle()
         assertTrue(sink.spans("resurrect-drop", "screen_view").isEmpty())
+    }
+
+    @Test
+    fun aResurrectedScreenKeepsItsAttributeTypesForTheFilter() {
+        val store = InMemoryKeyValueStore()
+        val types = CopyOnWriteArrayList<String>()
+        val filter: (String, MutableMap<String, Any>) -> Boolean = { _, attrs ->
+            if (attrs["marker"] == "resurrect-types") types += "${attrs["count"]?.let { it::class.simpleName }}"
+            attrs["drop"] != true
+        }
+        launch(store, beforeSend = filter)
+            .beginScreen("screen_view", mapOf("marker" to "resurrect-types", "drop" to true, "count" to 3L))
+
+        val next = launch(store, beforeSend = filter)
+        next.resurrectRootSpan()
+        next.emitSpan("probe", mapOf("marker" to "resurrect-types"))
+        next.forceFlush()
+        sink.awaitSpan("resurrect-types", "probe")
+        sink.settle()
+        assertTrue(sink.spans("resurrect-types", "screen_view").isEmpty(), "dropped on the same Boolean the live span had")
+        assertEquals("Long", types.first(), "the filter sees the type the live span had: $types")
     }
 
     @Test

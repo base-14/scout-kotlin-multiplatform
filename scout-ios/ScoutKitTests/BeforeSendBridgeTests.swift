@@ -37,7 +37,39 @@ final class BeforeSendBridgeTests: XCTestCase {
         XCTAssertTrue(filter("screen_view", NSMutableDictionary()))
     }
 
-    func testStartHandsTheFilterToTheEngine() {
+    func testSwiftNumbersKeepTheirType() {
+        let filter = Scout.engineFilter { _, attributes in
+            attributes["int32"] = Int32(1)
+            attributes["nsOne"] = NSNumber(value: 1)
+            attributes["uint"] = UInt(7)
+            attributes["float"] = Float(0.5)
+            attributes["wholeDouble"] = 3.0
+            attributes["flag"] = false
+            return true
+        }
+        let attrs = NSMutableDictionary()
+        XCTAssertTrue(filter("x", attrs))
+        XCTAssertEqual((attrs["int32"] as? KotlinLong)?.int64Value, 1, "a 1 is not a boolean")
+        XCTAssertEqual((attrs["nsOne"] as? KotlinLong)?.int64Value, 1)
+        XCTAssertEqual((attrs["uint"] as? KotlinLong)?.int64Value, 7)
+        XCTAssertEqual((attrs["float"] as? KotlinDouble)?.doubleValue, 0.5)
+        XCTAssertEqual((attrs["wholeDouble"] as? KotlinDouble)?.doubleValue, 3.0)
+        XCTAssertEqual((attrs["flag"] as? KotlinBoolean)?.boolValue, false)
+    }
+
+    func testEngineValuesMovedToAnotherKeyKeepTheirType() {
+        let filter = Scout.engineFilter { _, attributes in
+            attributes["renamed"] = attributes.removeValue(forKey: "count")
+            return true
+        }
+        let attrs = NSMutableDictionary(dictionary: ["count": KotlinInt(value: 1)])
+        XCTAssertTrue(filter("x", attrs))
+        XCTAssertTrue(attrs["renamed"] is KotlinInt, "\(String(describing: attrs["renamed"]))")
+    }
+
+    // Starts the process-wide engine, so it stays out of the way of the live smoke test.
+    func testStartHandsTheFilterToTheEngine() throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["SCOUT_TEST_TOKEN"] != nil, "the live smoke test owns the engine")
         final class Seen { let lock = NSLock(); var calls: [(String, String?)] = [] }
         let seen = Seen()
         Scout.start(

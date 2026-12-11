@@ -34,6 +34,7 @@ object ScoutEngine {
      * full argument list keep compiling. No effect once initialized.
      */
     fun setBeforeSend(beforeSend: ((String, MutableMap<String, Any>) -> Boolean)?) {
+        if (core?.config?.debugLogging == true) println("SCOUTDBG setBeforeSend after initialize: ignored")
         pendingBeforeSend = beforeSend
     }
 

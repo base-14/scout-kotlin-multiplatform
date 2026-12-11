@@ -48,10 +48,7 @@ public enum Scout {
         enabled: Bool = true,
         beforeSend: ((_ name: String, _ attributes: inout [String: Any]) -> Bool)? = nil
     ) {
-        ScoutEngine.shared.setBeforeSend(beforeSend: beforeSend.map { filter in
-            let bridged = engineFilter(filter)
-            return { name, attributes in KotlinBoolean(value: bridged(name, attributes)) }
-        })
+        ScoutEngine.shared.setBeforeSend(beforeSend: engineBeforeSend(beforeSend))
         ScoutEngine.shared.configure(
             serviceName: serviceName,
             endpoint: endpoint,
@@ -127,15 +124,31 @@ public enum Scout {
 
     private static func engineValue(_ value: Any) -> Any {
         switch value {
+        // Already the engine's own types (also a value moved to another key).
         case let v as KotlinBoolean: return v
+        case let v as KotlinByte: return v
+        case let v as KotlinShort: return v
+        case let v as KotlinInt: return v
         case let v as KotlinLong: return v
+        case let v as KotlinFloat: return v
         case let v as KotlinDouble: return v
         case let v as String: return v
-        case let v as Bool: return KotlinBoolean(value: v)
-        case let v as Int: return KotlinLong(value: Int64(v))
-        case let v as Int64: return KotlinLong(value: v)
-        case let v as Double: return KotlinDouble(value: v)
+        // Every Swift number and Bool bridges to NSNumber. Only a real Bool is a CFBoolean,
+        // so a 1 stays an integer.
+        case let v as NSNumber:
+            if CFGetTypeID(v) == CFBooleanGetTypeID() { return KotlinBoolean(value: v.boolValue) }
+            if CFNumberIsFloatType(v) { return KotlinDouble(value: v.doubleValue) }
+            return KotlinLong(value: v.int64Value)
         default: return "\(value)"
+        }
+    }
+
+    private static func engineBeforeSend(
+        _ beforeSend: ((String, inout [String: Any]) -> Bool)?
+    ) -> ((String, KotlinMutableDictionary<NSString, AnyObject>) -> KotlinBoolean)? {
+        return beforeSend.map { filter in
+            let bridged = engineFilter(filter)
+            return { name, attributes in KotlinBoolean(value: bridged(name, attributes)) }
         }
     }
 
@@ -179,8 +192,10 @@ public enum Scout {
         maxOfflineStorageMb: Int = 5,
         debugLogging: Bool = false,
         userSampling: Bool? = nil,
-        enabled: Bool = true
+        enabled: Bool = true,
+        beforeSend: ((_ name: String, _ attributes: inout [String: Any]) -> Bool)? = nil
     ) {
+        ScoutEngine.shared.setBeforeSend(beforeSend: engineBeforeSend(beforeSend))
         ScoutEngine.shared.configure(
             serviceName: serviceName,
             endpoint: endpoint,

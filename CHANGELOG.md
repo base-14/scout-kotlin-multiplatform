@@ -14,7 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ## Unreleased — scout-core · scout-android · scout-ios · scout-kmp
 
 ### Added
-- **`beforeSend` on iOS.** A Swift app can pass `beforeSend:` to `Scout.start(…)` to edit or drop data before it is sent. Before this, the filter existed only for apps that build a `ScoutConfig` (Android and scout-kmp). Attached layers on iOS can call `ScoutEngine.setBeforeSend` before `configure`.
+- **`beforeSend` on iOS.** A Swift app can pass `beforeSend:` to `Scout.start(…)` (or `Scout.startBridge(…)`) to edit or drop data before it is sent. Before this, the filter existed only for apps that build a `ScoutConfig` (Android and scout-kmp). Attached layers on iOS can call `ScoutEngine.setBeforeSend` before `configure`.
 - **`ScoutBeforeSend`** constants for what the filter sees for a log: `LOG`, `LOG_MESSAGE`, `LOG_SEVERITY`.
 
 ### Changed
@@ -22,8 +22,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   - **Logs** (`logInfo`, `logError`, … and logs forwarded from Flutter or React Native) are filtered with `name = "log"`. The message is in `attributes["log.message"]` and the severity in `attributes["log.severity"]`, and both can be edited.
   - **Metrics** (gauges and forwarded metrics) are filtered with the metric name. Attributes can be edited; the value can't.
   - **Spans started and ended separately** (HTTP calls, screens) are filtered once, when they end, with every attribute, so attributes added at the end (status code, final URL) are included. Previously they were filtered at start and end attributes went out unfiltered. A dropped screen now still keeps the spans recorded on it in one trace; before, those spans lost their parent.
-  - **A screen resurrected** on the next launch after the app died on it is filtered before it is sent.
+  - **A screen resurrected** on the next launch after the app died on it is filtered before it is sent, with the attribute types the live screen had.
 - **A `beforeSend` that throws now drops the item.** Previously the exception reached the caller.
+- **For Android and scout-kmp apps that already use `beforeSend`:**
+  - `beginSpan` / `beginScreen` no longer return `null` for an item your filter drops, because the filter now runs when the span ends.
+  - A first-party HTTP call your filter drops has already sent its `traceparent` header, so your backend's spans for it point to a parent that never arrives.
+  - The filter now sees HTTP spans with their end attributes, such as `http.response.status_code` (an `Int` on Android; a string on iOS).
+  - The screen saved for resurrection (and its name, used as `screen.name` on a crash from that screen) is stored before filtering, like a saved crash report. Filter `screen.name` on every item to hide a screen name; dropping `screen_view` alone doesn't.
 
 ## 2026-11-13 — scout-core 0.1.12 · scout-android 0.1.13 · scout-ios 0.1.13 · scout-kmp 0.1.15
 

@@ -416,6 +416,7 @@ class ScoutCore(
         private val isRoot: Boolean = false,
     ) {
         private val startedInGeneration = generation
+        private val endLock = ScoutLock()
         private var ended = false
 
         val traceparent: String
@@ -427,8 +428,9 @@ class ScoutCore(
             errorMessage: String? = null,
         ) {
             // Started before a disable (or a disable/enable cycle): never exported.
-            if (!isEnabled || startedInGeneration != generation || ended) return
-            ended = true
+            if (!isEnabled || startedInGeneration != generation) return
+            val first = endLock.withLock { !ended.also { ended = true } }
+            if (!first) return
             val all = LinkedHashMap(startAttributes).apply { putAll(attributes) }
             // A dropped span is never ended, so it is never exported. Spans
             // parented on it keep its trace.
@@ -873,11 +875,34 @@ class ScoutCore(
         val name: String,
         val startNanos: Long,
         val attrs: Map<String, String>,
-    )
+        /** Non-string attribute types, so beforeSend sees a resurrected root as it saw the live one. */
+        val types: Map<String, String> = emptyMap(),
+    ) {
+        fun typedAttrs(): LinkedHashMap<String, Any> {
+            val out = LinkedHashMap<String, Any>()
+            for ((k, v) in attrs) {
+                out[k] = when (types[k]) {
+                    TYPE_BOOLEAN -> v.toBooleanStrictOrNull() ?: v
+                    TYPE_LONG -> v.toLongOrNull() ?: v
+                    TYPE_DOUBLE -> v.toDoubleOrNull() ?: v
+                    else -> v
+                }
+            }
+            return out
+        }
+    }
 
     private fun persistActiveRoot(traceId: String, spanId: String, name: String, attrs: Map<String, Any>, startNanos: Long) {
         runCatching {
-            val snap = RootSnapshot(traceId, spanId, name, startNanos, attrs.mapValues { it.value.toString() })
+            val types = LinkedHashMap<String, String>()
+            for ((k, v) in attrs) {
+                when (v) {
+                    is Boolean -> types[k] = TYPE_BOOLEAN
+                    is Int, is Long -> types[k] = TYPE_LONG
+                    is Float, is Double -> types[k] = TYPE_DOUBLE
+                }
+            }
+            val snap = RootSnapshot(traceId, spanId, name, startNanos, attrs.mapValues { it.value.toString() }, types)
             store.putString(KEY_ACTIVE_ROOT, crashJson.encodeToString(RootSnapshot.serializer(), snap))
         }
     }
@@ -897,7 +922,7 @@ class ScoutCore(
         val raw = store.getString(KEY_ACTIVE_ROOT) ?: return
         store.remove(KEY_ACTIVE_ROOT)
         val snap = runCatching { crashJson.decodeFromString(RootSnapshot.serializer(), raw) }.getOrNull() ?: return
-        val attrs = LinkedHashMap<String, Any>(snap.attrs)
+        val attrs = snap.typedAttrs()
         attrs["scout.resurrected"] = "true"
         if (!passesBeforeSend(snap.name, attrs)) return
         val body = OtlpJsonSerializer.serializeRaw(
@@ -1049,6 +1074,9 @@ class ScoutCore(
         const val KEY_CRASH_EPOCH_MILLIS = "scout.crash_epoch_millis"
         const val REPORTED_CRASH_LIMIT = 50
         const val KEY_DISABLED_SINCE = "scout.disabled_since"
+        const val TYPE_BOOLEAN = "boolean"
+        const val TYPE_LONG = "long"
+        const val TYPE_DOUBLE = "double"
 
         /** Session and identity keys a forwarded log may not override. */
         val OWNER_LOG_KEYS = setOf(
