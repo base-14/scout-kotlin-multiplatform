@@ -29,7 +29,13 @@ class SwiftKeysSyncTest {
         val expected = kotlin.declaredFields
             .filter { Modifier.isStatic(it.modifiers) && it.type == String::class.java }
             .associate { camelCase(it.name) to it.get(null) as String }
-        assertEquals(expected.toSortedMap(), swiftConstants(swiftEnum).toSortedMap(), "Scout.$swiftEnum")
+        val swift = swiftConstants(swiftEnum)
+        assertTrue(
+            swift.isNotEmpty(),
+            "couldn't parse Scout.$swiftEnum in ${swiftFile.path}: expected `    public enum $swiftEnum {` " +
+                "holding `public static let name = \"value\"` lines, closed by `    }`",
+        )
+        assertEquals(expected.toSortedMap(), swift.toSortedMap(), "Scout.$swiftEnum")
     }
 
     /** `static let name = "value"` lines inside `public enum <name> { … }`. */
