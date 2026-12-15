@@ -19,8 +19,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "ScoutNative",
-            url: "https://github.com/base-14/scout-kotlin-multiplatform/releases/download/ios-0.1.13/Scout.xcframework.zip",
-            checksum: "fe6734db549ef9c0414efd65ad0ca867aef737e0d094f68e822c3504b41bca7b"
+            url: "https://github.com/base-14/scout-kotlin-multiplatform/releases/download/ios-0.1.14/Scout.xcframework.zip",
+            checksum: "4c3187192991f99ec2b57280c9361d074abc51aeff720086c93f29e2dc62b2e4"
         ),
         .target(
             name: "ScoutKit",
