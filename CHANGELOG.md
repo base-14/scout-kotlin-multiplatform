@@ -11,7 +11,7 @@ Each SDK is published to Maven Central independently via its own tag (`core-`, `
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## Unreleased — scout-core · scout-android · scout-ios · scout-kmp
+## 2026-12-15 — scout-core 0.1.13 · scout-android 0.1.14 · scout-ios 0.1.14 · scout-kmp 0.1.16
 
 ### Added
 - **`beforeSend` on iOS.** A Swift app can pass `beforeSend:` to `Scout.start(…)` (or `Scout.startBridge(…)`) to edit or drop data before it is sent. Before this, the filter existed only for apps that build a `ScoutConfig` (Android and scout-kmp). Attached layers on iOS can call `ScoutEngine.setBeforeSend` before `configure`.
