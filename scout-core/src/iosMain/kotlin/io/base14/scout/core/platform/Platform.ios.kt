@@ -35,3 +35,16 @@ actual class ScoutLock actual constructor() {
         }
     }
 }
+
+/** Each thread gets its own instance. */
+@kotlin.native.concurrent.ThreadLocal
+private object ThreadFlags {
+    val raised = HashSet<ThreadFlag>()
+}
+
+actual class ThreadFlag actual constructor() {
+    actual fun get(): Boolean = this in ThreadFlags.raised
+    actual fun set(value: Boolean) {
+        if (value) ThreadFlags.raised.add(this) else ThreadFlags.raised.remove(this)
+    }
+}

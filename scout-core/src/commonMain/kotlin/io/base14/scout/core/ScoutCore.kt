@@ -15,6 +15,7 @@ import io.base14.scout.core.identity.Identity
 import io.base14.scout.core.internal.putAny
 import io.base14.scout.core.platform.KeyValueStore
 import io.base14.scout.core.platform.ScoutLock
+import io.base14.scout.core.platform.ThreadFlag
 import io.base14.scout.core.platform.epochMillis
 import io.base14.scout.core.platform.epochNanos
 import io.base14.scout.core.platform.isoUtc
@@ -332,6 +333,7 @@ class ScoutCore(
         if (!isEnabled || !config.enableMetrics || !sessionManager.allowsLogsAndMetrics()) return
         val attrs = LinkedHashMap(attributes)
         attrs[ScoutAttributes.SESSION_ID] = sessionManager.sessionId()
+        if (!passesBeforeSend(name, attrs)) return
         metricEmitter.emit(listOf(MetricPoint(name, value, unit, attrs, epochNanos())))
     }
 
@@ -390,12 +392,46 @@ class ScoutCore(
     private fun shouldEmit(name: String, sampled: Boolean): Boolean =
         sampled || (name in ScoutSpans.ERROR_CLASS && config.alwaysCaptureErrors)
 
+    /**
+     * Runs [ScoutConfig.beforeSend] on one span, log or metric, which it may
+     * edit in place. False drops it. So does a filter that throws: an app bug
+     * must not let out data the filter was written to stop. Anything the
+     * filter itself sends to Scout (e.g. a log through a helper) is dropped
+     * rather than filtered, which would recurse until the stack overflows.
+     */
+    private fun passesBeforeSend(name: String, attributes: MutableMap<String, Any>): Boolean {
+        val filter = config.beforeSend ?: return true
+        if (inBeforeSend.get()) {
+            if (config.debugLogging) println("SCOUTDBG $name sent from inside beforeSend, dropped")
+            return false
+        }
+        inBeforeSend.set(true)
+        return try {
+            filter(name, attributes)
+        } catch (e: Exception) {
+            if (config.debugLogging) println("SCOUTDBG beforeSend threw on $name, dropped: $e")
+            false
+        } finally {
+            inBeforeSend.set(false)
+        }
+    }
+
+    private val inBeforeSend = ThreadFlag()
+
+    /**
+     * A span started now and ended later. Its attributes are held until [end],
+     * so `beforeSend` runs once on everything it will be exported with.
+     */
     inner class ScoutSpan internal constructor(
         private val span: Span,
         private val sampled: Boolean,
+        private val name: String,
+        private val startAttributes: Map<String, Any>,
         private val isRoot: Boolean = false,
     ) {
         private val startedInGeneration = generation
+        private val endLock = ScoutLock()
+        private var ended = false
 
         val traceparent: String
             get() = "00-${span.spanContext.traceId}-${span.spanContext.spanId}-" + if (sampled) "01" else "00"
@@ -407,9 +443,16 @@ class ScoutCore(
         ) {
             // Started before a disable (or a disable/enable cycle): never exported.
             if (!isEnabled || startedInGeneration != generation) return
-            for ((k, v) in attributes) span.putAny(k, v)
-            if (errorMessage != null) span.setStatus(StatusData.Error(errorMessage))
-            span.end(endNanos)
+            val first = endLock.withLock { !ended.also { ended = true } }
+            if (!first) return
+            val all = LinkedHashMap(startAttributes).apply { putAll(attributes) }
+            // A dropped span is never ended, so it is never exported. Spans
+            // parented on it keep its trace.
+            if (passesBeforeSend(name, all)) {
+                for ((k, v) in all) span.putAny(k, v)
+                if (errorMessage != null) span.setStatus(StatusData.Error(errorMessage))
+                span.end(endNanos)
+            }
             if (isRoot) {
                 currentRootContext = null
                 clearActiveRoot()
@@ -428,14 +471,13 @@ class ScoutCore(
         val sampled = sessionManager.sampled()
         if (!shouldEmit(name, sampled)) return null
         val all = commonAttributes(sampled).apply { putAll(attributes) }
-        if (config.beforeSend?.invoke(name, all) == false) return null
         val span = tracer.startSpan(
             name,
             parentContext = currentRootContext,
             spanKind = if (isClient) SpanKind.CLIENT else SpanKind.INTERNAL,
             startTimestamp = startNanos,
-        ) { for ((k, v) in all) putAny(k, v) }
-        return ScoutSpan(span, sampled)
+        )
+        return ScoutSpan(span, sampled, name, all)
     }
 
     fun beginScreen(name: String, attributes: Map<String, Any> = emptyMap(), startNanos: Long = epochNanos()): ScoutSpan? {
@@ -443,13 +485,18 @@ class ScoutCore(
         val sampled = sessionManager.sampled()
         if (!shouldEmit(name, sampled)) return null
         val all = commonAttributes(sampled).apply { putAll(attributes) }
-        if (config.beforeSend?.invoke(name, all) == false) return null
-        val span = tracer.startSpan(name, parentContext = null, startTimestamp = startNanos) {
-            for ((k, v) in all) putAny(k, v)
-        }
+        val span = tracer.startSpan(name, parentContext = null, startTimestamp = startNanos)
         currentRootContext = otel.context.root().storeSpan(span)
-        persistActiveRoot(span.spanContext.traceId, span.spanContext.spanId, name, all, startNanos)
-        return ScoutSpan(span, sampled, isRoot = true)
+        // The copy kept on the device in case the app dies on this screen is
+        // filtered now, so nothing the filter removes is stored at rest. The
+        // live span is filtered again when it ends; only one of them is sent.
+        val saved = LinkedHashMap(all)
+        if (passesBeforeSend(name, saved)) {
+            persistActiveRoot(span.spanContext.traceId, span.spanContext.spanId, name, saved, startNanos)
+        } else {
+            clearActiveRoot()
+        }
+        return ScoutSpan(span, sampled, name, all, isRoot = true)
     }
 
     fun emitSpan(
@@ -464,7 +511,7 @@ class ScoutCore(
         val sampled = sessionManager.sampled()
         if (!shouldEmit(name, sampled)) return
         val all = commonAttributes(sampled).apply { putAll(attributes) }
-        if (config.beforeSend?.invoke(name, all) == false) return
+        if (!passesBeforeSend(name, all)) return
         val span = tracer.startSpan(name, parentContext = currentRootContext, spanKind = kind, startTimestamp = startNanos) {
             for ((k, v) in all) putAny(k, v)
         }
@@ -559,7 +606,7 @@ class ScoutCore(
         val sampled = sessionManager.sampled()
         if (!shouldEmit(fwd.name, sampled)) return
         val all = commonAttributes(sampled).apply { for ((k, v) in fwd.attributes) put(k, v) }
-        if (config.beforeSend?.invoke(fwd.name, all) == false) return
+        if (!passesBeforeSend(fwd.name, all)) return
         val kind = when (fwd.kind) {
             "CLIENT" -> SpanKind.CLIENT
             "SERVER" -> SpanKind.SERVER
@@ -603,21 +650,22 @@ class ScoutCore(
         if (!isEnabled || !config.enableLogging) return
         for (l in io.base14.scout.core.bridge.BridgeCodec.decodeLogs(payloadJson)) {
             runCatching {
+                // The forwarding layer (e.g. Flutter in delegated mode) may stamp its
+                // own shadow session; this engine owns the session, so its keys win,
+                // as they do for bridged spans.
+                val all = LinkedHashMap<String, Any>()
+                for ((k, v) in l.attributes) if (k !in OWNER_LOG_KEYS) all[k] = v
+                all[ScoutAttributes.SESSION_ID] = sessionManager.sessionId()
+                all[ScoutAttributes.SESSION_TYPE] = "user"
+                all.putAll(logSamplingAttrs())
+                all[ScoutAttributes.USER_ANONYMOUS_ID] = identity.anonymousId
+                identity.userId?.let { all[ScoutAttributes.USER_ID] = it }
+                val record = filterLog(all, l.body, l.severityText, severityFromInt(l.severityNumber)) ?: return@runCatching
                 loggerFor(l.scope).emit(
-                    body = l.body,
-                    severityNumber = severityFromInt(l.severityNumber),
-                    severityText = l.severityText,
-                    attributes = {
-                        // The forwarding layer (e.g. Flutter in delegated mode) may stamp its
-                        // own shadow session; this engine owns the session, so its keys win,
-                        // as they do for bridged spans.
-                        for ((k, v) in l.attributes) if (k !in OWNER_LOG_KEYS) putAny(k, v)
-                        setStringAttribute(ScoutAttributes.SESSION_ID, sessionManager.sessionId())
-                        setStringAttribute(ScoutAttributes.SESSION_TYPE, "user")
-                        for ((k, v) in logSamplingAttrs()) setStringAttribute(k, v)
-                        setStringAttribute(ScoutAttributes.USER_ANONYMOUS_ID, identity.anonymousId)
-                        identity.userId?.let { setStringAttribute(ScoutAttributes.USER_ID, it) }
-                    },
+                    body = record.message,
+                    severityNumber = record.severity,
+                    severityText = record.severityText,
+                    attributes = { for ((k, v) in all) putAny(k, v) },
                 )
             }
         }
@@ -626,9 +674,10 @@ class ScoutCore(
     fun ingestForwardedMetrics(payloadJson: String) {
         if (!isEnabled || !config.enableMetrics) return
         val points =
-            io.base14.scout.core.bridge.BridgeCodec.decodeMetrics(payloadJson).map { m ->
+            io.base14.scout.core.bridge.BridgeCodec.decodeMetrics(payloadJson).mapNotNull { m ->
                 val attrs = LinkedHashMap<String, Any>(m.attributes)
                 attrs[ScoutAttributes.SESSION_ID] = sessionManager.sessionId()
+                if (!passesBeforeSend(m.name, attrs)) return@mapNotNull null
                 MetricPoint(m.name, m.value, m.unit, attrs, m.timestampUnixNano?.toLongOrNull() ?: epochNanos())
             }
         if (points.isNotEmpty()) runCatching { metricEmitter.emit(points) }
@@ -871,6 +920,7 @@ class ScoutCore(
         val raw = store.getString(KEY_ACTIVE_ROOT) ?: return
         store.remove(KEY_ACTIVE_ROOT)
         val snap = runCatching { crashJson.decodeFromString(RootSnapshot.serializer(), raw) }.getOrNull() ?: return
+        // Already filtered when it was saved (see beginScreen).
         val body = OtlpJsonSerializer.serializeRaw(
             resourceAttrs = resourceAttrs + (ScoutResourceAttributes.SERVICE_NAME to config.serviceName),
             scopeName = SCOUT_SCOPE_NAME,
@@ -894,19 +944,52 @@ class ScoutCore(
             ScoutLogLevel.WARNING -> SeverityNumber.WARN
             ScoutLogLevel.ERROR -> SeverityNumber.ERROR
         }
+        val all = LinkedHashMap<String, Any>()
+        all[ScoutAttributes.SESSION_ID] = sessionManager.sessionId()
+        all[ScoutAttributes.SESSION_TYPE] = "user"
+        all.putAll(logSamplingAttrs())
+        all[ScoutAttributes.USER_ANONYMOUS_ID] = identity.anonymousId
+        identity.userId?.let { all[ScoutAttributes.USER_ID] = it }
+        all.putAll(attributes)
+        val record = filterLog(all, message, level.name, severity) ?: return
         logger.emit(
-            body = message,
-            severityNumber = severity,
-            severityText = level.name,
-            attributes = {
-                setStringAttribute(ScoutAttributes.SESSION_ID, sessionManager.sessionId())
-                setStringAttribute(ScoutAttributes.SESSION_TYPE, "user")
-                for ((k, v) in logSamplingAttrs()) setStringAttribute(k, v)
-                setStringAttribute(ScoutAttributes.USER_ANONYMOUS_ID, identity.anonymousId)
-                identity.userId?.let { setStringAttribute(ScoutAttributes.USER_ID, it) }
-                for ((k, v) in attributes) putAny(k, v)
-            },
+            body = record.message,
+            severityNumber = record.severity,
+            severityText = record.severityText,
+            attributes = { for ((k, v) in all) putAny(k, v) },
         )
+    }
+
+    /** A log's message and severity as `beforeSend` left them. */
+    private class FilteredLog(val message: String, val severityText: String, val severity: SeverityNumber)
+
+    /**
+     * Runs `beforeSend` on a log, named [ScoutBeforeSend.LOG], with its message
+     * and severity in [attributes] so they can be edited too. They are taken
+     * out again before export. Null when the log is dropped.
+     */
+    private fun filterLog(
+        attributes: MutableMap<String, Any>,
+        message: String,
+        severityText: String,
+        severity: SeverityNumber,
+    ): FilteredLog? {
+        if (config.beforeSend == null) return FilteredLog(message, severityText, severity)
+        attributes[ScoutBeforeSend.LOG_MESSAGE] = message
+        attributes[ScoutBeforeSend.LOG_SEVERITY] = severityText
+        if (!passesBeforeSend(ScoutBeforeSend.LOG, attributes)) return null
+        val editedMessage = attributes.remove(ScoutBeforeSend.LOG_MESSAGE)?.toString() ?: ""
+        val editedText = attributes.remove(ScoutBeforeSend.LOG_SEVERITY)?.toString()
+        val editedSeverity = editedText?.let(::severityFromText) ?: return FilteredLog(editedMessage, severityText, severity)
+        return FilteredLog(editedMessage, editedText, editedSeverity)
+    }
+
+    private fun severityFromText(text: String): SeverityNumber? = when (text.uppercase()) {
+        "DEBUG" -> SeverityNumber.DEBUG
+        "INFO" -> SeverityNumber.INFO
+        "WARN", "WARNING" -> SeverityNumber.WARN
+        "ERROR" -> SeverityNumber.ERROR
+        else -> null
     }
 
     fun emit(

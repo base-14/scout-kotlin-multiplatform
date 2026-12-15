@@ -45,8 +45,11 @@ public enum Scout {
         maxOfflineStorageMb: Int = 5,
         debugLogging: Bool = false,
         userSampling: Bool? = nil,
-        enabled: Bool = true
+        enabled: Bool = true,
+        beforeSend: (@Sendable (_ name: String, _ attributes: inout [String: Any]) -> Bool)? = nil
     ) {
+        // Only when given, so a filter a host set with ScoutEngine.setBeforeSend is kept.
+        if let filter = engineBeforeSend(beforeSend) { ScoutEngine.shared.setBeforeSend(beforeSend: filter) }
         ScoutEngine.shared.configure(
             serviceName: serviceName,
             endpoint: endpoint,
@@ -95,6 +98,62 @@ public enum Scout {
         }
     }
 
+    /// Runs a Swift `beforeSend` on the engine's attribute dictionary and writes its edits back.
+    /// Values the engine put in come back unchanged; Swift numbers and booleans become their
+    /// Kotlin types so they keep their type on export.
+    static func engineFilter(
+        _ filter: @escaping @Sendable (String, inout [String: Any]) -> Bool
+    ) -> (String, NSMutableDictionary) -> Bool {
+        return { name, attributes in
+            var copy: [String: Any] = [:]
+            for (key, value) in attributes {
+                if let key = key as? String { copy[key] = value }
+            }
+            let original = NSDictionary(dictionary: attributes)
+            let keep = filter(name, &copy)
+            attributes.removeAllObjects()
+            for (key, value) in copy {
+                if let old = original[key], (old as AnyObject) === (value as AnyObject) {
+                    attributes[key] = old
+                } else {
+                    attributes[key] = engineValue(value)
+                }
+            }
+            return keep
+        }
+    }
+
+    private static func engineValue(_ value: Any) -> Any {
+        switch value {
+        // Already the engine's own types (also a value moved to another key).
+        case let v as KotlinBoolean: return v
+        case let v as KotlinByte: return v
+        case let v as KotlinShort: return v
+        case let v as KotlinInt: return v
+        case let v as KotlinLong: return v
+        case let v as KotlinFloat: return v
+        case let v as KotlinDouble: return v
+        case let v as String: return v
+        case let v as UInt64 where v > UInt64(Int64.max): return KotlinDouble(value: Double(v))
+        // Every Swift number and Bool bridges to NSNumber. Only a real Bool is a CFBoolean,
+        // so a 1 stays an integer.
+        case let v as NSNumber:
+            if CFGetTypeID(v) == CFBooleanGetTypeID() { return KotlinBoolean(value: v.boolValue) }
+            if CFNumberIsFloatType(v) { return KotlinDouble(value: v.doubleValue) }
+            return KotlinLong(value: v.int64Value)
+        default: return "\(value)"
+        }
+    }
+
+    private static func engineBeforeSend(
+        _ beforeSend: (@Sendable (String, inout [String: Any]) -> Bool)?
+    ) -> ((String, KotlinMutableDictionary<NSString, AnyObject>) -> KotlinBoolean)? {
+        return beforeSend.map { filter in
+            let bridged = engineFilter(filter)
+            return { name, attributes in KotlinBoolean(value: bridged(name, attributes)) }
+        }
+    }
+
     public static func startBridge(
         serviceName: String,
         endpoint: String,
@@ -135,8 +194,11 @@ public enum Scout {
         maxOfflineStorageMb: Int = 5,
         debugLogging: Bool = false,
         userSampling: Bool? = nil,
-        enabled: Bool = true
+        enabled: Bool = true,
+        beforeSend: (@Sendable (_ name: String, _ attributes: inout [String: Any]) -> Bool)? = nil
     ) {
+        // Only when given, so a filter a host set with ScoutEngine.setBeforeSend is kept.
+        if let filter = engineBeforeSend(beforeSend) { ScoutEngine.shared.setBeforeSend(beforeSend: filter) }
         ScoutEngine.shared.configure(
             serviceName: serviceName,
             endpoint: endpoint,

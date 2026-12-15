@@ -5,11 +5,15 @@ import Scout
 // Live end-to-end smoke test. Fill SCOUT_TEST_ENDPOINT / SCOUT_TEST_TOKEN (env or below) with a
 // real collector before running; skipped if unset. Verifies data reaches the collector on iOS.
 final class ScoutSmokeTests: XCTestCase {
+    static let token = ProcessInfo.processInfo.environment["SCOUT_TEST_TOKEN"] ?? "<YOUR_SCOUT_INGEST_TOKEN>"
+    /// Whether the live test runs. It owns the process-wide engine, so other tests that start it skip.
+    static var isLive: Bool { !token.hasPrefix("<") }
+
     func testEmitsToCollector() throws {
         let env = ProcessInfo.processInfo.environment
         let endpoint = env["SCOUT_TEST_ENDPOINT"] ?? "https://your-collector.example/otlp"
-        let token = env["SCOUT_TEST_TOKEN"] ?? "<YOUR_SCOUT_INGEST_TOKEN>"
-        try XCTSkipIf(token.hasPrefix("<"), "Set SCOUT_TEST_ENDPOINT / SCOUT_TEST_TOKEN to run the live smoke test")
+        let token = Self.token
+        try XCTSkipIf(!Self.isLive, "Set SCOUT_TEST_ENDPOINT / SCOUT_TEST_TOKEN to run the live smoke test")
 
         Scout.start(
             serviceName: "ios-smoke-test",
@@ -22,7 +26,7 @@ final class ScoutSmokeTests: XCTestCase {
         Scout.setScreen("SmokeHome")
         Scout.logInfo("ios smoke test log")
         Scout.logEvent("ios_smoke_event")
-        Scout.setUser("ios-tester-1")
+        Scout.setUser(id: "ios-tester-1")
         Scout.addBreadcrumb(type: "test", message: "smoke breadcrumb")
         Scout.reportError(NSError(domain: "SmokeDomain", code: 42, userInfo: [NSLocalizedDescriptionKey: "handled smoke error"]))
         Scout.setScreen("SmokeDetail")

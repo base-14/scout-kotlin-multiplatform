@@ -11,6 +11,7 @@ import io.base14.scout.core.semantics.ScoutAttributes
 import io.base14.scout.core.semantics.ScoutSpans
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.darwin.Darwin
+import kotlin.concurrent.Volatile
 
 /**
  * The Kotlin/Native bridge that the Swift `ScoutKit` layer drives. It owns the shared engine
@@ -25,6 +26,23 @@ object ScoutEngine {
 
     /** A [setEnabled] call made before [initialize]; it wins over `ScoutConfig.enabled`. */
     private val pendingEnabled = PendingEnabled()
+
+    @Volatile private var pendingBeforeSend: ((String, MutableMap<String, Any>) -> Boolean)? = null
+
+    /**
+     * The `ScoutConfig.beforeSend` filter for the next [configure]. Its own
+     * call rather than a `configure` parameter, so existing callers of that
+     * full argument list keep compiling. Call it before [configure] (or
+     * `Scout.start`); it has no effect once initialized. `Scout.start` with a
+     * `beforeSend:` replaces it.
+     */
+    fun setBeforeSend(beforeSend: ((String, MutableMap<String, Any>) -> Boolean)?) {
+        if (core != null) {
+            if (core?.config?.debugLogging == true) println("SCOUTDBG setBeforeSend after initialize: ignored")
+            return
+        }
+        pendingBeforeSend = beforeSend
+    }
 
     // The collector endpoint, exposed so HTTP instrumentation can skip the SDK's own
     // telemetry uploads (otherwise every export is captured as a new http.request → loop).
@@ -134,7 +152,9 @@ object ScoutEngine {
 
     fun initialize(config: ScoutConfig) {
         if (core != null) return
-        val effective = pendingEnabled.applyTo(config)
+        val effective = pendingEnabled.applyTo(config).let { c ->
+            pendingBeforeSend?.let { c.copy(beforeSend = it) } ?: c
+        }
         if (effective.enableCrashTracking) IosCrashReporter.install()
         collectorEndpoint = effective.endpoint
         val created = ScoutCore(
