@@ -4,3 +4,7 @@
 -keepclasseswithmembernames class * {
     native <methods>;
 }
+# Ktor (through scout-core) references JVM-only debugger detection; R8 fails an app's
+# release build on these missing classes otherwise.
+-dontwarn java.lang.management.ManagementFactory
+-dontwarn java.lang.management.RuntimeMXBean

@@ -14,24 +14,36 @@ internal class NativeCrashHandler(private val app: Application, private val core
     private val crashFile = File(app.cacheDir, "scout_native_crash")
     private val imagesFile = File(app.cacheDir, "scout_native_images")
 
+    private val pendingCrashFile = File(app.cacheDir, "scout_native_crash.pending")
+    private val pendingImagesFile = File(app.cacheDir, "scout_native_images.pending")
+
     fun install() {
         if (!loaded) return
+        // Set aside before nativeInstall rewrites the images file, so a drain this launch
+        // defers (it starts disabled) still reads the images of the process that crashed.
+        if (crashFile.exists()) {
+            runCatching { crashFile.renameTo(pendingCrashFile) }
+            runCatching { pendingImagesFile.delete() }
+            if (imagesFile.exists()) runCatching { imagesFile.renameTo(pendingImagesFile) }
+        }
         // Kept until an enabled point when this launch starts disabled.
         core.runWhenEnabled { drainPrevious() }
         runCatching { nativeInstall(crashFile.absolutePath, imagesFile.absolutePath) }
     }
 
     private fun drainPrevious() {
-        if (!crashFile.exists()) return
-        if (core.occurredWhileDisabled(crashFile.lastModified())) {
+        if (!pendingCrashFile.exists()) return
+        val crashedAt = pendingCrashFile.lastModified()
+        if (core.occurredWhileDisabled(crashedAt)) {
             // Written by a crash while RUM was disabled: never reported.
-            runCatching { crashFile.delete() }
-            runCatching { imagesFile.delete() }
+            runCatching { pendingCrashFile.delete() }
+            runCatching { pendingImagesFile.delete() }
             return
         }
-        val report = runCatching { crashFile.readText() }.getOrNull()
-        val images = runCatching { if (imagesFile.exists()) imagesFile.readText() else null }.getOrNull()
-        runCatching { crashFile.delete() }
+        val report = runCatching { pendingCrashFile.readText() }.getOrNull()
+        val images = runCatching { if (pendingImagesFile.exists()) pendingImagesFile.readText() else null }.getOrNull()
+        runCatching { pendingCrashFile.delete() }
+        runCatching { pendingImagesFile.delete() }
         if (report.isNullOrBlank()) return
 
         var signalName = ""
@@ -71,10 +83,16 @@ internal class NativeCrashHandler(private val app: Application, private val core
                 "crash.fault_address" to faultAddr,
                 ScoutAttributes.CRASH_STACK_TRACE to frames.toString().trim(),
                 "crash.registers_json" to registers,
-                ScoutAttributes.CRASH_TIMESTAMP to isoUtc(epochMillis()),
+                // The report file is written by the signal handler, so its time is the crash's.
+                ScoutAttributes.CRASH_TIMESTAMP to isoUtc(crashedAt.takeIf { it > 0 } ?: epochMillis()),
                 ScoutAttributes.CRASH_LAST_SCREEN to (core.lastPersistedScreenName() ?: CurrentScreen.name ?: ""),
             )
-        attrs["crash.signal_code_name"] = io.base14.scout.android.internal.CrashContext.signalCodeName(signalName, signalCode)
+        val codeName = io.base14.scout.android.internal.CrashContext.signalCodeName(signalName, signalCode)
+        attrs["crash.signal_code_name"] = codeName
+        // Groups crashes by signal and code in the crash list, instead of one "native_signal" row.
+        if (signalName.isNotEmpty()) {
+            attrs[ScoutAttributes.CRASH_REASON] = if (codeName.isNotEmpty()) "$signalName ($codeName)" else signalName
+        }
         attrs["crash.report_id"] = randomUuidString()
         attrs["crash.report_type"] = "native_signal"
         attrs["crash.report_version"] = "1.0"
@@ -88,10 +106,11 @@ internal class NativeCrashHandler(private val app: Application, private val core
             attrs["crash.binary_images_json"] = imagesToJson(it)
             attrs["crash.binary_images_count"] = it.lineSequence().count { l -> l.isNotBlank() }
         }
-        runCatching { imagesFile.delete() }
 
         core.emit(ScoutSpans.NATIVE_CRASH, attrs, errorMessage = "Native crash ($signalName)")
-        core.nativeCrashesCapturedThisLaunch++
+        // Exit info finds this death already reported, whether the OS recorded it as a native
+        // crash or, as it can when the handler re-raises the signal, as a JVM crash.
+        core.markCrashReported(crashedAt.takeIf { it > 0 } ?: epochMillis())
     }
 
     private fun registersToJson(regs: String): String {

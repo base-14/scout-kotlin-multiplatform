@@ -56,6 +56,8 @@ import kotlinx.serialization.json.put
 import okio.Path
 import okio.Path.Companion.toPath
 import kotlin.concurrent.Volatile
+import kotlin.time.ExperimentalTime
+import kotlin.time.Instant
 
 class ScoutCore(
     val config: ScoutConfig,
@@ -283,7 +285,7 @@ class ScoutCore(
 
     /**
      * [occurredWhileDisabled] for a crash report's raw timestamp (epoch seconds,
-     * millis or micros, as written by the platform crash reporter). When the
+     * millis or micros, or ISO 8601 as KSCrash's report store returns it). When the
      * previous process ended disabled and the time cannot be read, the report
      * is treated as disabled-time and dropped.
      */
@@ -293,6 +295,50 @@ class ScoutCore(
         return occurredWhileDisabled(millis)
     }
 
+    /**
+     * Records a crash caught in-process (iOS KSCrash) so a later MetricKit report of the same
+     * crash is recognised as a copy by [absorbMetricKitCopy].
+     */
+    fun recordInProcessCrash(
+        rawTimestamp: String?,
+        buildVersion: String?,
+        signal: Int?,
+    ) {
+        val millis = rawTimestamp?.trim()?.let(::crashTimestampMillis) ?: return
+        runCatching {
+            val recent = MetricKitCrashes.decode(store.getString(KEY_IN_PROCESS_CRASHES))
+            recent.add(MetricKitCrashes.InProcessCrash(millis, buildVersion?.takeIf { it.isNotEmpty() }, signal))
+            store.putString(KEY_IN_PROCESS_CRASHES, MetricKitCrashes.encode(recent, epochMillis()))
+        }
+    }
+
+    /**
+     * True when this MetricKit crash report copies an in-process crash recorded by
+     * [recordInProcessCrash]; that crash is then used up, so it absorbs one report only.
+     */
+    fun absorbMetricKitCopy(
+        windowBegin: Long,
+        windowEnd: Long,
+        buildVersion: String?,
+        signal: Int?,
+        terminationReason: String?,
+    ): Boolean =
+        runCatching {
+            val recent = MetricKitCrashes.decode(store.getString(KEY_IN_PROCESS_CRASHES))
+            val absorbed =
+                MetricKitCrashes.absorbDuplicate(
+                    recent,
+                    windowBegin,
+                    windowEnd,
+                    buildVersion?.takeIf { it.isNotEmpty() },
+                    signal,
+                    terminationReason,
+                )
+            if (absorbed) store.putString(KEY_IN_PROCESS_CRASHES, MetricKitCrashes.encode(recent, epochMillis()))
+            absorbed
+        }.getOrDefault(false)
+
+    @OptIn(ExperimentalTime::class)
     private fun crashTimestampMillis(raw: String): Long? {
         raw.toLongOrNull()?.let { v ->
             return when {
@@ -301,7 +347,8 @@ class ScoutCore(
                 else -> v * 1_000 // seconds
             }
         }
-        return raw.toDoubleOrNull()?.let { (it * 1_000).toLong() }
+        raw.toDoubleOrNull()?.let { return (it * 1_000).toLong() }
+        return runCatching { Instant.parse(raw).toEpochMilliseconds() }.getOrNull()
     }
 
     private fun markDisabledSince() {
@@ -753,9 +800,6 @@ class ScoutCore(
 
     private val crashJson = Json { ignoreUnknownKeys = true }
 
-    @Volatile
-    var nativeCrashesCapturedThisLaunch: Int = 0
-
     private val initEpochMillis = epochMillis()
 
     fun msSinceInit(): Long = epochMillis() - initEpochMillis
@@ -882,10 +926,16 @@ class ScoutCore(
         attrs[ScoutAttributes.ERROR_HANDLED] = "false"
         attrs[ScoutAttributes.ERROR_HANDLING] = "unhandled"
         attrs[ScoutAttributes.ERROR_SOURCE_TYPE] = "android"
-        attrs[ScoutAttributes.CRASH_TYPE] = "jvm_crash"
+        // A native_crash in the shape scout-flutter and scout-react report a JVM crash in, so
+        // the RUM crash view opens it and offers ProGuard symbolication of its stack.
+        attrs[ScoutAttributes.CRASH_TYPE] = "jvm_exception"
+        val crashType = type ?: "Throwable"
+        attrs[ScoutAttributes.CRASH_REASON] =
+            if (message.isNullOrBlank() || message == crashType) crashType else "$crashType: $message"
+        attrs[ScoutAttributes.ERROR_STACK_TRACE]?.let { attrs[ScoutAttributes.CRASH_STACK_TRACE] = it }
         attrs[ScoutAttributes.CRASH_LAST_SCREEN]?.let { attrs[ScoutAttributes.SCREEN_NAME] = it }
         val statusMessage = message?.takeIf { it.isNotBlank() } ?: type ?: "app crash"
-        emitSpan(ScoutSpans.APP_CRASH, attrs, status = StatusData.Error(statusMessage))
+        emitSpan(ScoutSpans.NATIVE_CRASH, attrs, status = StatusData.Error(statusMessage))
         persistMillis?.let { markCrashReported(it) }
     }
 
@@ -1066,6 +1116,7 @@ class ScoutCore(
 
     private companion object {
         const val KEY_PENDING_CRASH = "scout.pending_crash"
+        const val KEY_IN_PROCESS_CRASHES = "scout.ios.in_process_crashes"
         const val KEY_ACTIVE_ROOT = "scout.active_root"
         const val KEY_CRASH_EPOCH_MILLIS = "scout.crash_epoch_millis"
         const val REPORTED_CRASH_LIMIT = 50

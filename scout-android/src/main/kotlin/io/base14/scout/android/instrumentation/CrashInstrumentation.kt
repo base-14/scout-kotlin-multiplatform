@@ -12,12 +12,15 @@ internal class CrashInstrumentation(private val core: ScoutCore) {
     fun install() {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            runCatching { report(throwable) }
+            runCatching { report(thread, throwable) }
             previous?.uncaughtException(thread, throwable)
         }
     }
 
-    private fun report(t: Throwable) {
+    private fun report(
+        thread: Thread,
+        t: Throwable,
+    ) {
         // Crashes while disabled are never persisted, so no later launch replays them.
         if (!core.isEnabled) return
         val type = t::class.qualifiedName ?: "Throwable"
@@ -35,6 +38,7 @@ internal class CrashInstrumentation(private val core: ScoutCore) {
                 put(ScoutAttributes.CRASH_TIMESTAMP, isoUtc(epochMillis()))
                 put(ScoutAttributes.CRASH_STATUS, "started")
                 put(ScoutAttributes.CRASH_LAST_SCREEN, CurrentScreen.name ?: "")
+                put(ScoutAttributes.CRASH_THREAD_NAME, thread.name ?: "")
                 put(ScoutAttributes.BREADCRUMBS, core.breadcrumbs.toJson())
             }
         runCatching { core.persistCrash(attrs) }

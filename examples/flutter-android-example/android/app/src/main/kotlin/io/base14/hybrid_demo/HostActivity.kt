@@ -51,7 +51,7 @@ class HostActivity : ComponentActivity() {
                     },
                     onNativeException = {
                         // Uncaught on the main thread → the SDK's global handler auto-captures it
-                        // as a single app_crash span (with stack trace), replayed on next launch.
+                        // as a single native_crash span (with stack trace), replayed on next launch.
                         throw IllegalStateException("Test native exception from HostActivity")
                     },
                     onHttpCall = { httpCall() },

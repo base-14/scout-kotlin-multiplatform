@@ -219,8 +219,8 @@ class RuntimeEnableSimulationTest {
         scout.setEnabled(true)
         assertEquals(1, replayed)
         scout.forceFlush()
-        sink.awaitSpan("day-crash", "app_crash")
-        assertEquals(scout.sessionId, sink.span("day-crash", "app_crash")[ScoutAttributes.SESSION_ID])
+        sink.awaitSpan("day-crash", "native_crash")
+        assertEquals(scout.sessionId, sink.span("day-crash", "native_crash")[ScoutAttributes.SESSION_ID])
     }
 
     @Test
@@ -237,6 +237,9 @@ class RuntimeEnableSimulationTest {
         assertTrue(next.crashReportOccurredWhileDisabled((during * 1_000).toString()), "micros")
         assertTrue(next.crashReportOccurredWhileDisabled(during.toString()), "millis")
         assertFalse(next.crashReportOccurredWhileDisabled((beforeDisabled / 1_000 - 1).toString()), "seconds")
+        // KSCrash's report store returns the time as ISO 8601.
+        assertTrue(next.crashReportOccurredWhileDisabled(java.time.Instant.ofEpochMilli(during).toString()), "iso")
+        assertFalse(next.crashReportOccurredWhileDisabled("2020-01-01T00:00:00.000000Z"), "iso before the disabled run")
         assertTrue(next.crashReportOccurredWhileDisabled("not-a-time"), "unknown time after a disabled run: drop")
         assertTrue(next.crashReportOccurredWhileDisabled(null))
 

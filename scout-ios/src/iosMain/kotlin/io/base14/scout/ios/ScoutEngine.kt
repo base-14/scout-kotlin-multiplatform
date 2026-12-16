@@ -172,7 +172,13 @@ object ScoutEngine {
         }
         instrumentation = IosInstrumentation(created, processStartNanos).also { it.start() }
         // Reports from an earlier enabled run wait for an enabled point when this launch starts disabled.
-        if (effective.enableCrashTracking) created.runWhenEnabled { runCatching { IosCrashReporter.drainPending() } }
+        if (effective.enableCrashTracking) {
+            created.runWhenEnabled {
+                runCatching { IosCrashReporter.drainPending() }
+                // After the drain, so MetricKit copies of the crashes it just reported are recognised.
+                IosMetricKitSubscriber.start()
+            }
+        }
     }
 
     /**
@@ -193,6 +199,18 @@ object ScoutEngine {
         core?.crashReportOccurredWhileDisabled(rawTimestamp) ?: false
 
     internal fun occurredWhileDisabled(epochMillis: Long): Boolean = core?.occurredWhileDisabled(epochMillis) ?: false
+
+    internal fun recordInProcessCrash(rawTimestamp: String?, buildVersion: String?, signal: Int?) {
+        core?.recordInProcessCrash(rawTimestamp, buildVersion, signal)
+    }
+
+    internal fun absorbMetricKitCopy(
+        windowBegin: Long,
+        windowEnd: Long,
+        buildVersion: String?,
+        signal: Int?,
+        terminationReason: String?,
+    ): Boolean = core?.absorbMetricKitCopy(windowBegin, windowEnd, buildVersion, signal, terminationReason) ?: false
 
     private var currentScreenSpan: ScoutCore.ScoutSpan? = null
     private var currentScreenName: String? = null

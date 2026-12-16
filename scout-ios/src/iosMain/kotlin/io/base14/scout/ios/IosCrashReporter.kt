@@ -1,5 +1,6 @@
 package io.base14.scout.ios
 
+import io.base14.scout.core.MetricKitCrashes
 import io.base14.scout.kscrash.KSCrash
 import io.base14.scout.kscrash.KSCrashConfiguration
 import io.base14.scout.kscrash.KSCrashMonitorTypeApplicationState
@@ -70,6 +71,11 @@ internal object IosCrashReporter {
             }
             ScoutEngine.reportNativeCrash(attrs)
             ScoutEngine.reportAppCrash(attrs)
+            // MetricKit reports this crash again on a later launch; remembered so that copy is dropped.
+            val signal =
+                attrs["crash.signal_number"]?.toIntOrNull()
+                    ?: if (attrs["crash.nsexception_name"] != null) MetricKitCrashes.ABORT_SIGNAL else null
+            ScoutEngine.recordInProcessCrash(parsed["crash_timestamp"], attrs["crash.bundle_version"], signal)
         }
         store.deleteAllReports()
     }

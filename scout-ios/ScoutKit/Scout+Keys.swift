@@ -81,6 +81,7 @@ extension Scout {
         public static let crashStartedAt = "crash.started_at"
         public static let crashStatus = "crash.status"
         public static let crashThreadName = "crash.thread_name"
+        public static let crashSource = "crash.source"
         public static let crashSignal = "crash.signal"
         public static let crashSignalNumber = "crash.signal_number"
 
