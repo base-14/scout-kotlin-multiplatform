@@ -222,7 +222,7 @@ Keys your app adds itself, such as `user.email`, are plain strings.
 | Lifecycle | `app_lifecycle.changed` + session fg/bg | ✅ |
 | Taps | `user_interaction`; **Compose semantics labels** (contentDescription/text/testTag) + View tree | ✅ |
 | HTTP | `http.request` (OkHttp interceptor, spec keys) + **W3C `traceparent`** on first-party hosts | ✅ |
-| Errors / crash | `error`; uncaught JVM crash as `native_crash` (`crash.type=jvm_exception`, with stack); **synchronous persist + replay-on-launch**; `error.fingerprint` | ✅ |
+| Errors / crash | `error`; uncaught JVM crash as `native_crash` (`crash.type=jvm_exception`, with stack); **synchronous persist + replay-on-launch**; `error.fingerprint`. A JVM crash only the OS saw (`ApplicationExitInfo`) is `native_crash` with `crash.type=jvm_crash`, `crash.source=exit_info` and no stack | ✅ |
 | Native crash | in-process **NDK signal handler** → signal/registers/PC frames + **binary images w/ build-ids**; also `ApplicationExitInfo` | ✅ |
 | ANR | live main-thread watchdog + `ApplicationExitInfo` | ✅ |
 | Jank | `long_task`, `frozen_frame` (JankStats) | ✅ |

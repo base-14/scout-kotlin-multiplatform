@@ -14,25 +14,33 @@ internal class NativeCrashHandler(private val app: Application, private val core
     private val crashFile = File(app.cacheDir, "scout_native_crash")
     private val imagesFile = File(app.cacheDir, "scout_native_images")
 
-    private val pendingCrashFile = File(app.cacheDir, "scout_native_crash.pending")
-    private val pendingImagesFile = File(app.cacheDir, "scout_native_images.pending")
-
     fun install() {
         if (!loaded) return
         // Set aside before nativeInstall rewrites the images file, so a drain this launch
-        // defers (it starts disabled) still reads the images of the process that crashed.
+        // defers (it starts disabled) still reads the images of the process that crashed. One
+        // slot per crash, so a crash still waiting from a deferred launch isn't overwritten.
         if (crashFile.exists()) {
-            runCatching { crashFile.renameTo(pendingCrashFile) }
-            runCatching { pendingImagesFile.delete() }
-            if (imagesFile.exists()) runCatching { imagesFile.renameTo(pendingImagesFile) }
+            val slot = crashFile.lastModified()
+            runCatching { crashFile.renameTo(File(app.cacheDir, "$PENDING_CRASH$slot")) }
+            if (imagesFile.exists()) runCatching { imagesFile.renameTo(File(app.cacheDir, "$PENDING_IMAGES$slot")) }
         }
         // Kept until an enabled point when this launch starts disabled.
-        core.runWhenEnabled { drainPrevious() }
+        core.runWhenEnabled { drainPending() }
         runCatching { nativeInstall(crashFile.absolutePath, imagesFile.absolutePath) }
     }
 
-    private fun drainPrevious() {
-        if (!pendingCrashFile.exists()) return
+    private fun drainPending() {
+        val pending = app.cacheDir.listFiles { f -> f.name.startsWith(PENDING_CRASH) }.orEmpty()
+        for (file in pending.sortedBy { it.name.removePrefix(PENDING_CRASH).toLongOrNull() ?: 0L }) {
+            val slot = file.name.removePrefix(PENDING_CRASH)
+            runCatching { drainPrevious(file, File(app.cacheDir, "$PENDING_IMAGES$slot")) }
+        }
+    }
+
+    private fun drainPrevious(
+        pendingCrashFile: File,
+        pendingImagesFile: File,
+    ) {
         val crashedAt = pendingCrashFile.lastModified()
         if (core.occurredWhileDisabled(crashedAt)) {
             // Written by a crash while RUM was disabled: never reported.
@@ -147,6 +155,9 @@ internal class NativeCrashHandler(private val app: Application, private val core
     )
 
     private companion object {
+        const val PENDING_CRASH = "scout_native_crash.pending."
+        const val PENDING_IMAGES = "scout_native_images.pending."
+
         val loaded: Boolean =
             runCatching {
                 System.loadLibrary("scout_crash")

@@ -144,7 +144,8 @@ object MetricKitCrashes {
      * Removes and returns true for the in-process crash this MetricKit report duplicates: crash
      * time inside the payload window, same build version and signal where both sides know them.
      * A crash with the same signal is preferred over one whose signal is unknown. External
-     * terminations are never absorbed.
+     * terminations are never absorbed. Payload windows are usually a day long, so in practice this
+     * matches the same build and signal on the same day; each in-process crash absorbs one report.
      */
     fun absorbDuplicate(
         recent: MutableList<InProcessCrash>,

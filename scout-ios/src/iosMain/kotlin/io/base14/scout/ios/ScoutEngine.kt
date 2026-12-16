@@ -176,7 +176,7 @@ object ScoutEngine {
             created.runWhenEnabled {
                 runCatching { IosCrashReporter.drainPending() }
                 // After the drain, so MetricKit copies of the crashes it just reported are recognised.
-                IosMetricKitSubscriber.start()
+                runCatching { IosMetricKitSubscriber.start() }
             }
         }
     }

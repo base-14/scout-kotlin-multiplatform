@@ -1,6 +1,8 @@
 package io.base14.scout.ios
 
 import io.base14.scout.core.MetricKitCrashes
+import io.base14.scout.core.platform.randomUuidString
+import io.base14.scout.core.semantics.ScoutAttributes
 import io.base14.scout.kscrash.KSCrash
 import io.base14.scout.kscrash.KSCrashConfiguration
 import io.base14.scout.kscrash.KSCrashMonitorTypeApplicationState
@@ -30,11 +32,12 @@ import platform.Foundation.create
  * KSCrash-backed crash reporting living inside the Kotlin engine, so KMP apps get crash
  * capture from the single common `Scout.initialize` call. `install()` arms the handlers;
  * `drainPending()` reads reports captured on the previous run, flattens them into
- * `crash.*` attributes, and emits `native_crash` + `app_crash` through the engine.
+ * `crash.*` attributes, and emits one `native_crash` through the engine.
  * Port of ScoutKit's `ScoutCrashReporter`.
  */
 @OptIn(ExperimentalForeignApi::class, BetaInteropApi::class)
 internal object IosCrashReporter {
+    private val FATAL_TYPES = setOf("mach", "signal", "nsexception", "cpp_exception")
     private var installed = false
 
     fun install() {
@@ -69,13 +72,20 @@ internal object IosCrashReporter {
             attrs.getOrPut("error.type") {
                 attrs["crash.mach_exception"] ?: attrs["crash.signal"] ?: attrs["crash.type"] ?: "crash"
             }
+            // One span per crash, as on Android; the error.* fields the app_crash sibling carried ride on it.
+            attrs[ScoutAttributes.ERROR_ID] = randomUuidString()
+            attrs[ScoutAttributes.ERROR_HANDLED] = "false"
+            attrs[ScoutAttributes.ERROR_HANDLING] = "unhandled"
+            attrs[ScoutAttributes.ERROR_SOURCE_TYPE] = "ios"
             ScoutEngine.reportNativeCrash(attrs)
-            ScoutEngine.reportAppCrash(attrs)
-            // MetricKit reports this crash again on a later launch; remembered so that copy is dropped.
-            val signal =
-                attrs["crash.signal_number"]?.toIntOrNull()
-                    ?: if (attrs["crash.nsexception_name"] != null) MetricKitCrashes.ABORT_SIGNAL else null
-            ScoutEngine.recordInProcessCrash(parsed["crash_timestamp"], attrs["crash.bundle_version"], signal)
+            // MetricKit reports a fatal crash again on a later launch; remembered so that copy is
+            // dropped. User-reported and deadlock reports don't end the process, so MetricKit has none.
+            if (attrs["crash.type"] in FATAL_TYPES) {
+                val signal =
+                    attrs["crash.signal_number"]?.toIntOrNull()
+                        ?: if (attrs["crash.nsexception_name"] != null) MetricKitCrashes.ABORT_SIGNAL else null
+                ScoutEngine.recordInProcessCrash(parsed["crash_timestamp"], attrs["crash.bundle_version"], signal)
+            }
         }
         store.deleteAllReports()
     }
