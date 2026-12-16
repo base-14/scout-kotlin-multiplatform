@@ -23,9 +23,11 @@
 
 static char g_crash_path[1024];
 static char g_images_path[1024];
+static char g_images_tmp_path[1040];
 static struct sigaction g_old[SCOUT_NUM_SIGNALS];
 static const int g_signals[SCOUT_NUM_SIGNALS] = {SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGTRAP};
 static volatile sig_atomic_t g_handling = 0;
+static volatile sig_atomic_t g_crash_sig = 0;
 
 static const char *scout_signal_name(int sig) {
     switch (sig) {
@@ -147,7 +149,7 @@ static void scout_write_maps(int fd) {
     close(mfd);
 }
 
-// ---- binary images (captured at install: not async-signal-safe) ----
+// ---- binary images (captured at install, and again after a crash report is written) ----
 static void scout_hex(const unsigned char *bytes, size_t len, char *out, size_t out_sz) {
     static const char *hx = "0123456789abcdef";
     size_t j = 0;
@@ -193,13 +195,27 @@ static int scout_image_cb(struct dl_phdr_info *info, size_t size, void *data) {
 }
 
 static void scout_capture_images(void) {
-    int fd = open(g_images_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = open(g_images_tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return;
     dl_iterate_phdr(scout_image_cb, &fd);
     close(fd);
+    rename(g_images_tmp_path, g_images_path);
 }
 
 // ---- signal handler ----
+// A capture stuck on the loader lock must not turn the crash into a hang: hand the crash to the
+// chained handlers (debuggerd, other SDKs) as if this handler had finished.
+static void scout_capture_timeout(int unused) {
+    (void) unused;
+    for (int i = 0; i < SCOUT_NUM_SIGNALS; i++) sigaction(g_signals[i], &g_old[i], NULL);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, g_crash_sig);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+    raise(g_crash_sig);
+    _exit(128 + g_crash_sig);
+}
+
 static void scout_handler(int sig, siginfo_t *info, void *uc) {
     if (g_handling) _exit(1);
     g_handling = 1;
@@ -219,6 +235,21 @@ static void scout_handler(int sig, siginfo_t *info, void *uc) {
         _Unwind_Backtrace(scout_unwind_cb, &st);
         scout_write_maps(fd);
         close(fd);
+        // Libraries loaded after install (an app's own .so usually is) are missing from the
+        // install-time list, so their frames can't be symbolicated. Not async-signal-safe: it
+        // takes the loader lock, as the unwind above already does on arm64. The list is renamed
+        // into place, so a failure here keeps the install-time list; a fault here would skip the
+        // chained handlers, as a fault in the unwind would; a lock held elsewhere is cut short
+        // by the alarm.
+        g_crash_sig = sig;
+        struct sigaction on_alarm;
+        memset(&on_alarm, 0, sizeof(on_alarm));
+        on_alarm.sa_handler = scout_capture_timeout;
+        sigemptyset(&on_alarm.sa_mask);
+        sigaction(SIGALRM, &on_alarm, NULL);
+        alarm(2);
+        scout_capture_images();
+        alarm(0);
     }
 
     for (int i = 0; i < SCOUT_NUM_SIGNALS; i++) sigaction(g_signals[i], &g_old[i], NULL);
@@ -234,6 +265,7 @@ Java_io_base14_scout_android_instrumentation_NativeCrashHandler_nativeInstall(JN
     if (cp) { strncpy(g_crash_path, cp, sizeof(g_crash_path) - 1); (*env)->ReleaseStringUTFChars(env, crashPath, cp); }
     const char *ip = (*env)->GetStringUTFChars(env, imagesPath, NULL);
     if (ip) { strncpy(g_images_path, ip, sizeof(g_images_path) - 1); (*env)->ReleaseStringUTFChars(env, imagesPath, ip); }
+    snprintf(g_images_tmp_path, sizeof(g_images_tmp_path), "%s.tmp", g_images_path);
 
     scout_capture_images();
 

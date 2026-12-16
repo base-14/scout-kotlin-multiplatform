@@ -1,5 +1,7 @@
 package io.base14.scout.ios
 
+import io.base14.scout.core.MetricKitCrashes
+import io.base14.scout.core.platform.isoUtc
 import kotlinx.cinterop.BetaInteropApi
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.useContents
@@ -36,24 +38,62 @@ internal object IosMetricKitSubscriber {
         override fun didReceiveMetricPayloads(payloads: List<*>) {}
 
         override fun didReceiveDiagnosticPayloads(payloads: List<*>) {
-            for (p in payloads) {
-                val payload = p as? MXDiagnosticPayload ?: continue
-                // Diagnostics from a stretch spent disabled are never reported.
-                if (ScoutEngine.occurredWhileDisabled((payload.timeStampBegin.timeIntervalSince1970 * 1000).toLong())) continue
-                payload.crashDiagnostics?.forEach { c ->
-                    (c as? MXCrashDiagnostic)?.let { reportCrash(it) }
+            // Diagnostics from a stretch spent disabled are never reported.
+            val reported =
+                payloads.filterIsInstance<MXDiagnosticPayload>().filterNot {
+                    ScoutEngine.occurredWhileDisabled((it.timeStampBegin.timeIntervalSince1970 * 1000).toLong())
                 }
+            val crashes =
+                reported.flatMap { payload ->
+                    payload.crashDiagnostics.orEmpty().filterIsInstance<MXCrashDiagnostic>().map { it to payload }
+                }
+            // Reports with a known signal claim their in-process copy first, so one without a
+            // signal can't take the crash a same-signal report would have matched.
+            val (withSignal, withoutSignal) = crashes.partition { (crash, _) -> crash.signal != null }
+            (withSignal + withoutSignal).forEach { (crash, payload) -> reportCrash(crash, payload) }
+            for (payload in reported) {
                 payload.hangDiagnostics?.forEach { h ->
                     (h as? MXHangDiagnostic)?.let { reportHang(it) }
                 }
             }
         }
 
-        private fun reportCrash(crash: MXCrashDiagnostic) {
+        private fun reportCrash(
+            crash: MXCrashDiagnostic,
+            payload: MXDiagnosticPayload,
+        ) {
+            val signal = crash.signal?.intValue
+            val exceptionType = crash.exceptionType?.intValue
+            val termination = crash.terminationReason
+            val buildVersion = crash.metaData.applicationBuildVersion
+            val begin = (payload.timeStampBegin.timeIntervalSince1970 * 1000).toLong()
+            val end = (payload.timeStampEnd.timeIntervalSince1970 * 1000).toLong()
+            // KSCrash already reported this crash at the launch after it; a watchdog or other
+            // external kill is never caught in-process, so it is never a copy.
+            if (ScoutEngine.absorbMetricKitCopy(begin, end, buildVersion, signal, termination)) return
+            val reason = MetricKitCrashes.reason(termination, exceptionType, signal)
             val attrs = mutableMapOf("crash.type" to "metrickit_crash")
-            crash.signal?.let { attrs["crash.signal_number"] = it.stringValue }
-            crash.exceptionType?.let { attrs["crash.mach_exception_code"] = it.stringValue }
-            crash.terminationReason?.let { attrs["error.message"] = it }
+            attrs["crash.reason"] = reason
+            attrs["error.message"] = reason
+            // MetricKit only says which payload window the crash fell in; its start is the closest time.
+            attrs["crash.timestamp"] = isoUtc(begin)
+            attrs["crash.timestamp_source"] = "metric_kit_payload_begin"
+            attrs["crash.diagnostic_payload_time_begin"] = isoUtc(begin)
+            attrs["crash.diagnostic_payload_time_end"] = isoUtc(end)
+            signal?.let {
+                attrs["crash.signal_number"] = it.toString()
+                MetricKitCrashes.signalName(it)?.let { name -> attrs["crash.signal"] = name }
+            }
+            exceptionType?.let {
+                attrs["crash.exception_type"] = it.toString()
+                MetricKitCrashes.exceptionName(it)?.let { name -> attrs["crash.mach_exception"] = name }
+            }
+            crash.exceptionCode?.let { attrs["crash.exception_code"] = it.stringValue }
+            termination?.let { attrs["crash.termination_reason"] = it }
+            if (MetricKitCrashes.terminatedExternally(signal, termination)) attrs["crash.terminated_externally"] = "true"
+            attrs["crash.application_build_version"] = buildVersion
+            attrs["crash.os_version"] = crash.metaData.osVersion
+            attrs["crash.device_type"] = crash.metaData.deviceType
             dataToString(crash.callStackTree.JSONRepresentation())?.let {
                 attrs["crash.callstack_tree_json"] = it
             }

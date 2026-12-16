@@ -66,6 +66,7 @@ object ScoutAttributes {
     const val CRASH_STARTED_AT = "crash.started_at"
     const val CRASH_STATUS = "crash.status"
     const val CRASH_THREAD_NAME = "crash.thread_name"
+    const val CRASH_SOURCE = "crash.source"
     const val CRASH_SIGNAL = "crash.signal"
     const val CRASH_SIGNAL_NUMBER = "crash.signal_number"
 

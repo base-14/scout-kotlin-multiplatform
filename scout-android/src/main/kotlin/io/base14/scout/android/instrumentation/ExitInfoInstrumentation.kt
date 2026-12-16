@@ -21,7 +21,6 @@ internal class ExitInfoInstrumentation(
             val prefs = app.getSharedPreferences("scout_rum", Context.MODE_PRIVATE)
             val last = prefs.getLong(KEY_LAST, 0L)
             var newest = last
-            var skipNative = core.nativeCrashesCapturedThisLaunch
             for (info in am.getHistoricalProcessExitReasons(app.packageName, 0, 20)) {
                 if (info.timestamp <= last) continue
                 if (info.timestamp > newest) newest = info.timestamp
@@ -29,14 +28,14 @@ internal class ExitInfoInstrumentation(
                 if (core.occurredWhileDisabled(info.timestamp)) continue
                 when (info.reason) {
                     ApplicationExitInfo.REASON_CRASH_NATIVE ->
-                        if (skipNative > 0) {
-                            skipNative--
-                        } else {
+                        if (!core.crashAlreadyReported(info.timestamp, CRASH_DEDUP_WINDOW_MS)) {
                             emitCrash(info, ScoutSpans.NATIVE_CRASH, "native_signal")
                         }
                     ApplicationExitInfo.REASON_CRASH ->
                         if (!core.crashAlreadyReported(info.timestamp, CRASH_DEDUP_WINDOW_MS)) {
-                            emitCrash(info, ScoutSpans.APP_CRASH, "jvm_exception")
+                            // No stack: the OS records none for a JVM crash. Named as scout-react
+                            // names it, so the crash view explains why the stack is missing.
+                            emitCrash(info, ScoutSpans.NATIVE_CRASH, "jvm_crash")
                             core.markCrashReported(info.timestamp)
                         }
                     ApplicationExitInfo.REASON_ANR -> emitAnr(info)
@@ -56,6 +55,7 @@ internal class ExitInfoInstrumentation(
             mapOf(
                 ScoutAttributes.CRASH_TYPE to type,
                 ScoutAttributes.CRASH_REASON to (info.description ?: "exit reason ${info.reason}"),
+                ScoutAttributes.CRASH_SOURCE to "exit_info",
                 ScoutAttributes.CRASH_TIMESTAMP to isoUtc(info.timestamp),
                 "crash.importance" to info.importance,
                 "crash.pss_kb" to info.pss,
