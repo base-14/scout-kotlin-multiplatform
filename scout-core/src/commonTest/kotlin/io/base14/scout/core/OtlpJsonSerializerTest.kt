@@ -37,4 +37,22 @@ class OtlpJsonSerializerTest {
         assertTrue(json.contains("\"stringValue\":\"Home\""), json)
         assertTrue(json.contains("\"code\":2"), json)
     }
+
+    @Test
+    fun aNullStatusMessageLeavesTheStatusUnset() {
+        val json = OtlpJsonSerializer.serializeRaw(
+            resourceAttrs = mapOf("service.name" to "demo"),
+            scopeName = "base14.scout.android",
+            scopeVersion = "0.1.3",
+            traceId = "5b8efff798038103d269b633813fc60c",
+            spanId = "eee19b7ec3c1b174",
+            name = "screen_view",
+            attributes = mapOf("scout.resurrected" to "true"),
+            startNanos = 1000L,
+            endNanos = 2000L,
+            statusMessage = null,
+        )
+        Json.parseToJsonElement(json)
+        assertTrue(!json.contains("\"status\""), json)
+    }
 }

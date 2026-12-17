@@ -56,7 +56,8 @@ object OtlpJsonSerializer {
         attributes: Map<String, String>,
         startNanos: Long,
         endNanos: Long,
-        statusMessage: String,
+        /** Null leaves the status unset; otherwise the span is an error with this message. */
+        statusMessage: String?,
     ): String = buildJsonObject {
         putJsonArray("resourceSpans") {
             addJsonObject {
@@ -76,9 +77,11 @@ object OtlpJsonSerializer {
                                 put("startTimeUnixNano", startNanos.toString())
                                 put("endTimeUnixNano", endNanos.toString())
                                 put("attributes", stringAttrsToJson(attributes))
-                                putJsonObject("status") {
-                                    put("code", 2)
-                                    put("message", statusMessage)
+                                if (statusMessage != null) {
+                                    putJsonObject("status") {
+                                        put("code", 2)
+                                        put("message", statusMessage)
+                                    }
                                 }
                             }
                         }

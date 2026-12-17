@@ -1365,10 +1365,13 @@ class ScoutCore(
             traceId = snap.traceId,
             spanId = snap.spanId,
             name = snap.name,
-            attributes = snap.attrs + ("scout.resurrected" to "true"),
+            // The app ended while on this screen (a kill, a crash, swiped away): the screen view
+            // ended, it didn't fail, so its status stays unset. The crash, if any, is its own span.
+            attributes = snap.attrs + ("scout.resurrected" to "true") +
+                ("scout.end_reason" to "app terminated while on screen"),
             startNanos = snap.startNanos,
             endNanos = epochNanos(),
-            statusMessage = "resurrected: app terminated while on screen",
+            statusMessage = null,
         )
         resurrector.post(body)
     }

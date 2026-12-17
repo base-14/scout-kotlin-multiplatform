@@ -69,8 +69,11 @@ object Scout {
             // Reports from an earlier enabled run wait for an enabled point when this launch starts disabled.
             created.runWhenEnabled {
                 runCatching { created.replayPendingCrash() }
+                // Resurrecting the previous process's screen view clears its saved screen, which
+                // an ANR exit record of that process is attributed to.
+                val previousScreen = runCatching { created.lastPersistedScreenName() }.getOrNull()
                 runCatching { created.resurrectRootSpan() }
-                runCatching { ScoutInstrumentation.installExitInfoFallback(application, created, effective) }
+                runCatching { ScoutInstrumentation.installExitInfoFallback(application, created, effective, previousScreen) }
                 runCatching { ScoutInstrumentation.reportUncleanExit(application, created, effective) }
             }
         }

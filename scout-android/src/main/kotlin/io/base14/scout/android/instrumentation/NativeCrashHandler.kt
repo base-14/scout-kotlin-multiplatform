@@ -54,43 +54,19 @@ internal class NativeCrashHandler(private val app: Application, private val core
         runCatching { pendingImagesFile.delete() }
         if (report.isNullOrBlank()) return
 
-        var signalName = ""
-        var signalNum = 0
-        var signalCode = 0
-        var faultAddr = ""
-        var registers = "{}"
-        var threadCount = 0
-        val frames = StringBuilder()
-        val memoryMap = StringBuilder()
-        var inMaps = false
-
-        for (line in report.lineSequence()) {
-            when {
-                line == "maps_begin" -> inMaps = true
-                line == "maps_end" -> inMaps = false
-                inMaps -> memoryMap.appendLine(line)
-                line.startsWith("signal ") -> {
-                    val p = line.split(" ")
-                    signalNum = p.getOrNull(1)?.toIntOrNull() ?: 0
-                    signalName = p.getOrNull(2) ?: ""
-                    signalCode = p.getOrNull(4)?.toIntOrNull() ?: 0
-                    faultAddr = p.getOrNull(6) ?: ""
-                }
-                line.startsWith("thread_count ") -> threadCount = line.removePrefix("thread_count ").trim().toIntOrNull() ?: 0
-                line.startsWith("registers ") -> registers = registersToJson(line.removePrefix("registers ").trim())
-                line.startsWith("#") -> frames.appendLine(line)
-            }
-        }
+        val parsed = NativeCrashReport.parse(report)
+        val signalName = parsed.signalName
+        val signalCode = parsed.signalCode
 
         val attrs =
             mutableMapOf<String, Any>(
                 ScoutAttributes.CRASH_TYPE to "native_signal",
                 ScoutAttributes.CRASH_SIGNAL to signalName,
-                ScoutAttributes.CRASH_SIGNAL_NUMBER to signalNum,
+                ScoutAttributes.CRASH_SIGNAL_NUMBER to parsed.signalNumber,
                 "crash.signal_code" to signalCode,
-                "crash.fault_address" to faultAddr,
-                ScoutAttributes.CRASH_STACK_TRACE to frames.toString().trim(),
-                "crash.registers_json" to registers,
+                "crash.fault_address" to parsed.faultAddress,
+                ScoutAttributes.CRASH_STACK_TRACE to parsed.frames.joinToString("\n"),
+                "crash.registers_json" to registersToJson(parsed.registers),
                 // The report file is written by the signal handler, so its time is the crash's.
                 ScoutAttributes.CRASH_TIMESTAMP to isoUtc(crashedAt.takeIf { it > 0 } ?: epochMillis()),
                 ScoutAttributes.CRASH_LAST_SCREEN to (core.lastPersistedScreenName() ?: CurrentScreen.name ?: ""),
@@ -104,8 +80,16 @@ internal class NativeCrashHandler(private val app: Application, private val core
         attrs["crash.report_id"] = randomUuidString()
         attrs["crash.report_type"] = "native_signal"
         attrs["crash.report_version"] = "1.0"
-        if (threadCount > 0) attrs["crash.thread_count"] = threadCount
-        memoryMap.toString().trim().takeIf { it.isNotEmpty() }?.let { attrs["crash.memory_map"] = it }
+        if (parsed.threadCount > 0) attrs["crash.thread_count"] = parsed.threadCount
+        parsed.threadName?.let { attrs[ScoutAttributes.CRASH_THREAD_NAME] = it }
+        parsed.threadId?.let { attrs["crash.thread_id"] = it }
+        if (parsed.threadId != null && parsed.processId != null) {
+            attrs["crash.thread_is_main"] = parsed.threadId == parsed.processId
+        }
+        parsed.abortMessage?.let { attrs["crash.abort_message"] = it }
+        if (parsed.handlerFramesSkipped > 0) attrs["crash.handler_frames_skipped"] = parsed.handlerFramesSkipped
+        if (parsed.callerFromLinkRegister) attrs["crash.caller_from_lr"] = true
+        parsed.memoryMap.takeIf { it.isNotEmpty() }?.let { attrs["crash.memory_map"] = it }
         attrs.putAll(io.base14.scout.android.internal.CrashContext.collect(app))
         core.breadcrumbs.previousSessionJson.takeIf { it.isNotBlank() && it != "[]" }
             ?.let { attrs[ScoutAttributes.BREADCRUMBS] = it }
@@ -115,7 +99,10 @@ internal class NativeCrashHandler(private val app: Application, private val core
             attrs["crash.binary_images_count"] = it.lineSequence().count { l -> l.isNotBlank() }
         }
 
-        core.emit(ScoutSpans.NATIVE_CRASH, attrs, errorMessage = "Native crash ($signalName)")
+        // The abort message names the failure ("Thread suspension timed out: ..."), where the
+        // signal alone says only SIGABRT. The crash list still groups by crash.reason.
+        val message = parsed.abortMessage?.let { "Native crash ($signalName): ${it.lineSequence().first().take(200)}" }
+        core.emit(ScoutSpans.NATIVE_CRASH, attrs, errorMessage = message ?: "Native crash ($signalName)")
         @Suppress("DEPRECATION")
         core.nativeCrashesCapturedThisLaunch++
         // Exit info finds this death already reported, whether the OS recorded it as a native
@@ -123,10 +110,9 @@ internal class NativeCrashHandler(private val app: Application, private val core
         core.markCrashReported(crashedAt.takeIf { it > 0 } ?: epochMillis())
     }
 
-    private fun registersToJson(regs: String): String {
+    private fun registersToJson(regs: Map<String, String>): String {
         val sb = StringBuilder("{")
-        regs.split(" ").filter { it.contains("=") }.forEachIndexed { i, kv ->
-            val (k, v) = kv.split("=", limit = 2)
+        regs.entries.forEachIndexed { i, (k, v) ->
             if (i > 0) sb.append(",")
             sb.append("\"").append(k).append("\":\"").append(v).append("\"")
         }

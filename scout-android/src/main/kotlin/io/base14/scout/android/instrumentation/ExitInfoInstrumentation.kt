@@ -13,6 +13,8 @@ import io.base14.scout.core.semantics.ScoutSpans
 internal class ExitInfoInstrumentation(
     private val app: Application,
     private val core: ScoutCore,
+    /** The screen the previous process was last on, read before this launch's own replaced it. */
+    private val previousScreen: String? = null,
 ) {
     fun install() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
@@ -71,17 +73,21 @@ internal class ExitInfoInstrumentation(
 
     private fun emitAnr(info: ApplicationExitInfo) {
         val tombstone = readTrace(info)
+        val screen = previousScreen ?: core.lastPersistedScreenName() ?: ""
         val attrs =
             mutableMapOf<String, Any>(
-                ScoutAttributes.ANR_DURATION to "0.0",
+                // No anr.duration: the record doesn't say how long the app hung (this used to send 0).
                 ScoutAttributes.ANR_THRESHOLD to "5.0",
+                // The OS's description names the activity and window by per-event ids, so as the
+                // title it made every record its own crash group. It stays in crash.reason.
                 ScoutAttributes.CRASH_REASON to (info.description ?: "ANR"),
+                ANR_DESCRIPTION to (info.description ?: ""),
                 ScoutAttributes.CRASH_TIMESTAMP to isoUtc(info.timestamp),
                 ScoutAttributes.CRASH_TYPE to "anr",
                 ScoutAttributes.ANR_SOURCE to "exit_info",
-                ScoutAttributes.ERROR_MESSAGE to (info.description ?: "Application Not Responding"),
-                ScoutAttributes.CRASH_LAST_SCREEN to (core.lastPersistedScreenName() ?: ""),
-                ScoutAttributes.SCREEN_NAME to (core.lastPersistedScreenName() ?: ""),
+                ScoutAttributes.ERROR_MESSAGE to ANR_MESSAGE,
+                ScoutAttributes.CRASH_LAST_SCREEN to screen,
+                ScoutAttributes.SCREEN_NAME to screen,
             )
         if (!tombstone.isNullOrBlank()) {
             attrs["crash.tombstone"] = tombstone
@@ -98,7 +104,7 @@ internal class ExitInfoInstrumentation(
         val session = core.sessionAttrsAt(info.timestamp)
         if (ScoutAttributes.SESSION_ID !in session) core.lastPersistedSessionAttrs()?.let { attrs.putAll(it) }
         attrs.putAll(session)
-        core.emit(ScoutSpans.ANR, attrs, errorMessage = "Application Not Responding")
+        core.emit(ScoutSpans.ANR, attrs, errorMessage = ANR_MESSAGE)
     }
 
     private fun readTrace(info: ApplicationExitInfo): String? =
@@ -110,5 +116,9 @@ internal class ExitInfoInstrumentation(
         private const val KEY_LAST = "scout.last_exit_ts"
         private const val MAX_TOMBSTONE_BYTES = 128_000
         private const val CRASH_DEDUP_WINDOW_MS = 10_000L
+
+        /** The watchdog's message too, so both records of a hang share a title. */
+        private const val ANR_MESSAGE = "Application Not Responding"
+        private const val ANR_DESCRIPTION = "anr.description"
     }
 }
