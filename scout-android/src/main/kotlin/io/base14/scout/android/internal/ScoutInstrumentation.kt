@@ -41,8 +41,9 @@ internal object ScoutInstrumentation {
         app: Application,
         core: ScoutCore,
         config: ScoutConfig,
+        previousScreen: String? = null,
     ) {
-        if (config.enableCrashTracking) safe { ExitInfoInstrumentation(app, core).install() }
+        if (config.enableCrashTracking) safe { ExitInfoInstrumentation(app, core, previousScreen).install() }
     }
 
     /** After [installExitInfoFallback] and the crash replays, so the deaths they reported are known. */

@@ -18,6 +18,7 @@
 #include <sys/syscall.h>
 #include <dirent.h>
 #include <time.h>
+#include <sys/prctl.h>
 
 #ifndef SIGEV_THREAD_ID
 #define SIGEV_THREAD_ID 4
@@ -168,6 +169,94 @@ static void scout_write_maps(int fd) {
     close(mfd);
 }
 
+// ---- crashing thread: name and tid (prctl and gettid are syscalls, async-signal-safe) ----
+static void scout_write_thread(int fd) {
+    char name[17];
+    memset(name, 0, sizeof(name));
+    if (prctl(PR_GET_NAME, (unsigned long) name, 0, 0, 0) != 0) name[0] = '\0';
+    for (int i = 0; name[i]; i++) if (name[i] == '\n' || name[i] == '\r') name[i] = ' ';
+    char line[80];
+    // "thread <tid> <pid> <name>": the main thread's tid is the pid.
+    int n = snprintf(line, sizeof(line), "thread %d %d %s\n", (int) syscall(SYS_gettid), (int) getpid(), name);
+    if (n > 0) { ssize_t w = write(fd, line, (size_t) n); (void) w; }
+}
+
+// ---- abort message: what android_set_abort_message stored (ART's "Thread suspension timed
+// out", a libc FORTIFY failure, ...). Since Android 10 bionic keeps it in an anonymous mapping
+// named "abort message", behind two magic words; debuggerd reads it the same way. Only plain
+// reads of our own memory and of /proc/self/maps, so async-signal-safe. ----
+#define SCOUT_ABORT_MAGIC1 0xb18e40886ac388f0ULL
+#define SCOUT_ABORT_MAGIC2 0xc6dfba755a1de0b5ULL
+#define SCOUT_ABORT_MAX 1024
+
+static uintptr_t scout_parse_hex(const char *p, const char *end) {
+    uintptr_t v = 0;
+    for (; p < end; p++) {
+        char c = *p;
+        int d = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : -1;
+        if (d < 0) break;
+        v = (v << 4) | (uintptr_t) d;
+    }
+    return v;
+}
+
+static uintptr_t scout_find_abort_mapping(void) {
+    int mfd = open("/proc/self/maps", O_RDONLY);
+    if (mfd < 0) return 0;
+    static const char tag[] = "[anon:abort message]";
+    char buf[4096];
+    size_t have = 0;
+    uintptr_t found = 0;
+    for (;;) {
+        ssize_t r = read(mfd, buf + have, sizeof(buf) - have);
+        if (r <= 0) break;
+        have += (size_t) r;
+        size_t start = 0;
+        for (size_t i = 0; i < have; i++) {
+            if (buf[i] != '\n') continue;
+            size_t len = i - start;
+            if (len >= sizeof(tag) - 1 &&
+                memcmp(buf + i - (sizeof(tag) - 1), tag, sizeof(tag) - 1) == 0) {
+                found = scout_parse_hex(buf + start, buf + i);
+                break;
+            }
+            start = i + 1;
+        }
+        if (found) break;
+        // Keep the unfinished last line; a line longer than the buffer is dropped.
+        if (start == 0 && have == sizeof(buf)) have = 0;
+        else { memmove(buf, buf + start, have - start); have -= start; }
+    }
+    close(mfd);
+    return found;
+}
+
+static void scout_write_abort_message(int fd) {
+    uintptr_t base = scout_find_abort_mapping();
+    if (!base) return;
+    const uint64_t *magic = (const uint64_t *) base;
+    if (magic[0] != SCOUT_ABORT_MAGIC1 || magic[1] != SCOUT_ABORT_MAGIC2) return;
+    // struct abort_msg_t { size_t size; char msg[0]; }; size counts the struct itself.
+    size_t total = *(const size_t *) (base + 2 * sizeof(uint64_t));
+    const char *msg = (const char *) (base + 2 * sizeof(uint64_t) + sizeof(size_t));
+    if (total <= sizeof(size_t)) return;
+    size_t len = total - sizeof(size_t);
+    if (len > SCOUT_ABORT_MAX) len = SCOUT_ABORT_MAX;
+    char out[SCOUT_ABORT_MAX * 2 + 32];
+    size_t j = 0;
+    memcpy(out, "abort_message ", 14);
+    j = 14;
+    for (size_t i = 0; i < len && msg[i]; i++) {
+        char c = msg[i];
+        if (c == '\\') { out[j++] = '\\'; out[j++] = '\\'; }
+        else if (c == '\n') { out[j++] = '\\'; out[j++] = 'n'; }
+        else if (c == '\r') continue;
+        else out[j++] = c;
+    }
+    out[j++] = '\n';
+    ssize_t w = write(fd, out, j); (void) w;
+}
+
 // ---- binary images (captured at install, and again after a crash report is written) ----
 static void scout_hex(const unsigned char *bytes, size_t len, char *out, size_t out_sz) {
     static const char *hx = "0123456789abcdef";
@@ -281,6 +370,8 @@ static void scout_handler(int sig, siginfo_t *info, void *uc) {
         char tc[48];
         int tn = snprintf(tc, sizeof(tc), "thread_count %d\n", scout_thread_count());
         if (tn > 0) { ssize_t w = write(fd, tc, (size_t) tn); (void) w; }
+        scout_write_thread(fd);
+        if (sig == SIGABRT) scout_write_abort_message(fd);
         scout_write_registers(fd, uc);
         struct scout_bt_state st = {fd, 0};
         _Unwind_Backtrace(scout_unwind_cb, &st);
