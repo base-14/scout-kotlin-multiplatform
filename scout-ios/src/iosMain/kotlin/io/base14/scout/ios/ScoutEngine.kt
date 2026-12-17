@@ -500,6 +500,8 @@ object ScoutEngine {
         }
         val ended = hang.copy(lastSeenMillis = hang.startMillis + maxOf(durationMs, hang.durationMs))
         emitWatchdogHang(ended, nextLaunch = false, sessionAttrs = emptyMap(), breadcrumbs = breadcrumbsJson())
+        // Over: a later death of this process is not this hang's.
+        core?.markInProcessHangRecovered()
     }
 
     /**

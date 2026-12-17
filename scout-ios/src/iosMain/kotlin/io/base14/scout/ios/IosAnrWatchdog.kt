@@ -36,6 +36,10 @@ internal class IosAnrWatchdog(
     private val lastHeartbeatMs = AtomicLong(0)
     private val inHang = AtomicInt(0)
     private val pollIntervalMs: Long = maxOf(200L, thresholdMs / 5)
+
+    /** How much later than asked a sleep may end before this thread counts as stalled. */
+    private val stallSlackMs: Long = minOf(1_000L, thresholdMs - 2 * pollIntervalMs).coerceAtLeast(pollIntervalMs / 2)
+    private var pausedAtMs: Long = 0
     private var mainThreadPort: platform.darwin.thread_t = 0u
     private var hangStartMs: Long = 0
 
@@ -54,11 +58,6 @@ internal class IosAnrWatchdog(
         }
     }
 
-    private companion object {
-        /** How much later than asked a sleep may end before this thread counts as stalled. */
-        const val OVERSHOOT_SLACK_MS = 1_000L
-    }
-
     fun stop() {
         running.value = 0
     }
@@ -68,6 +67,7 @@ internal class IosAnrWatchdog(
      * suspends it there, and the time it spends suspended is no hang.
      */
     fun pause() {
+        pausedAtMs = nowMs()
         paused.value = 1
     }
 
@@ -81,8 +81,8 @@ internal class IosAnrWatchdog(
     private fun loop() {
         while (running.value == 1) {
             if (paused.value == 1) {
-                // Paused on the main thread, so a hang this watchdog saw has ended.
-                if (inHang.compareAndSet(1, 0)) listener.ended(lastHeartbeatMs.value - hangStartMs)
+                // Paused on the main thread, so a hang this watchdog saw had ended by then.
+                if (inHang.compareAndSet(1, 0)) listener.ended(pausedAtMs - hangStartMs)
                 usleep((pollIntervalMs * 1000).toUInt())
                 continue
             }
@@ -92,7 +92,7 @@ internal class IosAnrWatchdog(
             val sleptFrom = nowMs()
             usleep((pollIntervalMs * 1000).toUInt())
             val now = nowMs()
-            if (now - sleptFrom > pollIntervalMs * 2 + OVERSHOOT_SLACK_MS) {
+            if (now - sleptFrom > pollIntervalMs * 2 + stallSlackMs) {
                 // This thread didn't run either (the process was suspended or stopped, or the CPU
                 // starved it), so the main thread may simply not have had a turn: give it one
                 // threshold's time to answer before judging.
@@ -106,8 +106,9 @@ internal class IosAnrWatchdog(
             val elapsedMs = now - heartbeat
             if (elapsedMs >= thresholdMs) {
                 if (inHang.compareAndSet(0, 1)) {
-                    hangStartMs = heartbeat
-                    listener.started(elapsedMs, IosThreadBacktrace.capture(mainThreadPort))
+                    // Not before the stall: the main thread may have had no turn during it.
+                    hangStartMs = maxOf(heartbeat, stalledAtMs)
+                    listener.started(now - hangStartMs, IosThreadBacktrace.capture(mainThreadPort))
                 } else {
                     listener.continues(elapsedMs)
                 }

@@ -25,7 +25,8 @@ final class AppHangWatchdog {
     private var stalledAtNs: UInt64 = 0
     private var graceUntilNs: UInt64 = 0
     /// How much later than asked a sleep may end before this thread counts as stalled.
-    private static let overshootSlackMs: Double = 1000
+    private var stallSlackMs: Double = 1000
+    private var pausedAtNs: UInt64 = 0
     private var mainThreadPort: thread_t = thread_t(MACH_PORT_NULL)
 
     /// Call on the main thread (Scout.start runs at launch): captures the main thread's mach
@@ -35,6 +36,7 @@ final class AppHangWatchdog {
         running = true
         self.thresholdMs = thresholdMs
         self.pollIntervalMs = max(200, thresholdMs / 5)
+        self.stallSlackMs = max(pollIntervalMs / 2, min(1000, thresholdMs - 2 * pollIntervalMs))
         mainThreadPort = ScoutThreadBacktrace.currentPort()
         lastHeartbeatNs = DispatchTime.now().uptimeNanoseconds
         observeBackground()
@@ -48,6 +50,7 @@ final class AppHangWatchdog {
         #if canImport(UIKit)
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.pausedAtNs = DispatchTime.now().uptimeNanoseconds
             self?.paused = true
         }
         center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
@@ -62,10 +65,10 @@ final class AppHangWatchdog {
     private func loop() {
         while running {
             if paused {
-                // Paused on the main thread, so a hang this watchdog saw has ended.
+                // Paused on the main thread, so a hang this watchdog saw had ended by then.
                 if inHang {
                     inHang = false
-                    ScoutEngine.shared.hangEnded(durationMs: Int64(Double(lastHeartbeatNs &- hangStartNs) / 1_000_000.0))
+                    ScoutEngine.shared.hangEnded(durationMs: Int64(Double(pausedAtNs &- hangStartNs) / 1_000_000.0))
                 }
                 Thread.sleep(forTimeInterval: pollIntervalMs / 1000.0)
                 continue
@@ -76,7 +79,7 @@ final class AppHangWatchdog {
             let sleptFromNs = DispatchTime.now().uptimeNanoseconds
             Thread.sleep(forTimeInterval: pollIntervalMs / 1000.0)
             let nowNs = DispatchTime.now().uptimeNanoseconds
-            if Double(nowNs &- sleptFromNs) / 1_000_000.0 > pollIntervalMs * 2 + Self.overshootSlackMs {
+            if Double(nowNs &- sleptFromNs) / 1_000_000.0 > pollIntervalMs * 2 + stallSlackMs {
                 // This thread didn't run either (the process was suspended or stopped, or the CPU
                 // starved it), so the main thread may simply not have had a turn: give it one
                 // threshold's time to answer before judging.
@@ -91,10 +94,11 @@ final class AppHangWatchdog {
             if elapsedMs >= thresholdMs {
                 if !inHang {
                     inHang = true
-                    hangStartNs = heartbeatNs
+                    // Not before the stall: the main thread may have had no turn during it.
+                    hangStartNs = max(heartbeatNs, stalledAtNs)
                     let backtrace = ScoutThreadBacktrace.capture(mainThreadPort)
                     ScoutEngine.shared.hangStarted(
-                        elapsedMs: Int64(elapsedMs),
+                        elapsedMs: Int64(Double(nowNs &- hangStartNs) / 1_000_000.0),
                         mainThreadStack: backtrace.frames.joined(separator: "\n"),
                         binaryImagesJson: backtrace.binaryImagesJson
                     )

@@ -111,7 +111,7 @@ internal class IosInstrumentation(
      * way still gets its `app_startup`, as before, but no type or duration, so it stays out of the
      * cold start figures: iOS prewarmed the process, or the app first became active more than
      * [MAX_COLD_START_MS] after it started (it launched into the background, or the SDK started
-     * late). Scene-based apps report `.background` until their scene connects, so the
+     * that late). An SDK started while the app is already active times it up to then. Scene-based apps report `.background` until their scene connects, so the
      * application state at SDK start can't tell a background launch.
      */
     private fun emitStartup() {
@@ -121,26 +121,36 @@ internal class IosInstrumentation(
             return
         }
         val start = processStartEpochNanos() ?: processStartNanos
+        // Started after the app became active: it won't become active again for this launch.
+        if (NSThread.isMainThread && UIApplication.sharedApplication.applicationState == UIApplicationState.UIApplicationStateActive) {
+            emitColdStartup(start, sdkStartedNanos)
+            return
+        }
         val center = NSNotificationCenter.defaultCenter
         var observer: platform.darwin.NSObjectProtocol? = null
         observer =
             center.addObserverForName(UIApplicationDidBecomeActiveNotification, null, NSOperationQueue.mainQueue) { _ ->
                 observer?.let { center.removeObserver(it) }
                 observer = null
-                val end = epochNanos()
-                val durMs = (end - start) / 1_000_000L
-                if (durMs !in 0..MAX_COLD_START_MS) {
-                    emitUntimedStartup(sdkStartedNanos)
-                    return@addObserverForName
-                }
-                core.addBreadcrumb("startup", "cold ${durMs}ms")
-                core.emit(
-                    name = ScoutSpans.APP_STARTUP,
-                    attributes = startupAttributes("cold", durMs),
-                    startNanos = start,
-                    endNanos = end,
-                )
+                emitColdStartup(start, sdkStartedNanos)
             }
+    }
+
+    /** Cold start from [start] until now, or the untimed span when that's too long to be one. */
+    private fun emitColdStartup(start: Long, sdkStartedNanos: Long) {
+        val end = epochNanos()
+        val durMs = (end - start) / 1_000_000L
+        if (durMs !in 0..MAX_COLD_START_MS) {
+            emitUntimedStartup(sdkStartedNanos)
+            return
+        }
+        core.addBreadcrumb("startup", "cold ${durMs}ms")
+        core.emit(
+            name = ScoutSpans.APP_STARTUP,
+            attributes = startupAttributes("cold", durMs),
+            startNanos = start,
+            endNanos = end,
+        )
     }
 
     /** `app_startup` as releases before cold/warm types sent it: up to SDK start, no type. */
