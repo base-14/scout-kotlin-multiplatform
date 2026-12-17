@@ -23,6 +23,7 @@ internal class ExitInfoInstrumentation(
             val prefs = app.getSharedPreferences("scout_rum", Context.MODE_PRIVATE)
             val last = prefs.getLong(KEY_LAST, 0L)
             var newest = last
+            var reported = false
             for (info in am.getHistoricalProcessExitReasons(app.packageName, 0, 20)) {
                 if (info.timestamp <= last) continue
                 if (info.timestamp > newest) newest = info.timestamp
@@ -32,6 +33,7 @@ internal class ExitInfoInstrumentation(
                     ApplicationExitInfo.REASON_CRASH_NATIVE ->
                         if (!core.crashAlreadyReported(info.timestamp, CRASH_DEDUP_WINDOW_MS)) {
                             emitCrash(info, ScoutSpans.NATIVE_CRASH, "native_signal")
+                            reported = true
                         }
                     ApplicationExitInfo.REASON_CRASH ->
                         if (!core.crashAlreadyReported(info.timestamp, CRASH_DEDUP_WINDOW_MS)) {
@@ -39,13 +41,19 @@ internal class ExitInfoInstrumentation(
                             // names it, so the crash view explains why the stack is missing.
                             emitCrash(info, ScoutSpans.NATIVE_CRASH, "jvm_crash")
                             core.markCrashReported(info.timestamp)
+                            reported = true
                         }
                     // The watchdog reported this hang in-process before the OS killed the app.
                     ApplicationExitInfo.REASON_ANR ->
-                        if (!core.anrExitAlreadyReported(info.timestamp, info.pid)) emitAnr(info)
+                        if (!core.anrExitAlreadyReported(info.timestamp, info.pid)) {
+                            emitAnr(info)
+                            reported = true
+                        }
                 }
             }
             prefs.edit().putLong(KEY_LAST, newest).apply()
+            // Marked read: until exported, these reports live only in memory.
+            if (reported) core.forceFlush()
             // Every earlier process's exit records are read now; a reused pid must not find its hangs.
             core.pruneInProcessHangs(android.os.Process.myPid())
         }
