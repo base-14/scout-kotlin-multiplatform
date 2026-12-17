@@ -72,12 +72,16 @@ internal object IosCrashReporter {
             attrs.getOrPut("error.type") {
                 attrs["crash.mach_exception"] ?: attrs["crash.signal"] ?: attrs["crash.type"] ?: "crash"
             }
-            // One span per crash, as on Android; the error.* fields the app_crash sibling carried ride on it.
+            // The app_crash sibling exactly as earlier releases sent it, for their filters and
+            // dashboards; the RUM UI counts the native_crash only.
+            val sibling = LinkedHashMap(attrs)
+            // The error.* fields of the sibling also ride on native_crash.
             attrs[ScoutAttributes.ERROR_ID] = randomUuidString()
             attrs[ScoutAttributes.ERROR_HANDLED] = "false"
             attrs[ScoutAttributes.ERROR_HANDLING] = "unhandled"
             attrs[ScoutAttributes.ERROR_SOURCE_TYPE] = "ios"
-            ScoutEngine.reportNativeCrash(attrs)
+            ScoutEngine.reportNativeCrash(attrs, ScoutEngine.crashTimeSessionAttrs(parsed["crash_timestamp"]), null)
+            ScoutEngine.emitAppCrashSibling(sibling)
             // MetricKit reports a fatal crash again on a later launch; remembered so that copy is
             // dropped. User-reported and deadlock reports don't end the process, so MetricKit has none.
             if (attrs["crash.type"] in FATAL_TYPES) {

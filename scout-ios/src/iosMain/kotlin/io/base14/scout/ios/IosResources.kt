@@ -1,11 +1,19 @@
 package io.base14.scout.ios
 
+import io.base14.scout.core.ProcessFacts
 import io.base14.scout.core.semantics.ScoutResourceAttributes
+import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.alloc
+import kotlinx.cinterop.allocArray
+import kotlinx.cinterop.IntVar
+import kotlinx.cinterop.convert
+import kotlinx.cinterop.set
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
+import kotlinx.cinterop.sizeOf
 import kotlinx.cinterop.toKString
+import kotlinx.cinterop.value
 import platform.Foundation.NSBundle
 import platform.Foundation.NSFileManager
 import platform.Foundation.NSLocale
@@ -15,6 +23,16 @@ import platform.Foundation.currentLocale
 import platform.Foundation.localTimeZone
 import platform.Foundation.localeIdentifier
 import platform.UIKit.UIDevice
+import platform.darwin.CTL_KERN
+import platform.darwin.KERN_PROC
+import platform.darwin.KERN_PROC_PID
+import platform.darwin.P_TRACED
+import platform.darwin.kinfo_proc
+import platform.darwin.sysctl
+import platform.darwin.sysctlbyname
+import platform.posix.getpid
+import platform.posix.size_tVar
+import platform.posix.timeval
 import platform.posix.uname
 import platform.posix.utsname
 
@@ -98,8 +116,55 @@ fun iosResourceAttributes(): Map<String, String> {
         put(ScoutResourceAttributes.DEVICE_MODEL_NAME, machine ?: device.model)
         put(ScoutResourceAttributes.DEVICE_TYPE, "mobile")
         put(ScoutResourceAttributes.DEVICE_IS_JAIL_BROKEN, isJailbroken().toString())
+        // The uname machine (device model), as earlier releases sent it; kept for compatibility.
+        // device.model.name holds the model too.
         machine?.let { put(ScoutResourceAttributes.HOST_ARCH, it) }
         put(ScoutResourceAttributes.DEVICE_LOCALE, NSLocale.currentLocale.localeIdentifier)
         put(ScoutResourceAttributes.DEVICE_TIMEZONE, NSTimeZone.localTimeZone.name)
     }
+}
+
+/** What the next launch compares to tell an unclean exit from a reboot, an update or a debugger stop. */
+@OptIn(ExperimentalForeignApi::class)
+internal fun iosProcessFacts(): ProcessFacts =
+    ProcessFacts(
+        pid = getpid(),
+        processName = NSProcessInfo.processInfo.processName,
+        bootMillis = runCatching { bootMillis() }.getOrNull(),
+        appBuild = NSBundle.mainBundle.objectForInfoDictionaryKey("CFBundleVersion") as? String,
+        osBuild = runCatching { sysctlString("kern.osversion") }.getOrNull(),
+        debugged = runCatching { beingDebugged() }.getOrDefault(false),
+    )
+
+@OptIn(ExperimentalForeignApi::class)
+private fun bootMillis(): Long? = memScoped {
+    val tv = alloc<timeval>()
+    val size = alloc<size_tVar>()
+    size.value = sizeOf<timeval>().convert()
+    if (sysctlbyname("kern.boottime", tv.ptr, size.ptr, null, 0u) != 0) return null
+    tv.tv_sec * 1000L + tv.tv_usec / 1000
+}
+
+@OptIn(ExperimentalForeignApi::class)
+private fun sysctlString(name: String): String? = memScoped {
+    val size = alloc<size_tVar>()
+    if (sysctlbyname(name, null, size.ptr, null, 0u) != 0 || size.value == 0uL) return null
+    val buf = allocArray<ByteVar>(size.value.toInt())
+    if (sysctlbyname(name, buf, size.ptr, null, 0u) != 0) return null
+    buf.toKString().takeIf { it.isNotBlank() }
+}
+
+/** P_TRACED: a debugger is attached at launch (Xcode's stop button kills the app in the foreground). */
+@OptIn(ExperimentalForeignApi::class)
+private fun beingDebugged(): Boolean = memScoped {
+    val info = alloc<kinfo_proc>()
+    val size = alloc<size_tVar>()
+    size.value = sizeOf<kinfo_proc>().convert()
+    val mib = allocArray<IntVar>(4)
+    mib[0] = CTL_KERN
+    mib[1] = KERN_PROC
+    mib[2] = KERN_PROC_PID
+    mib[3] = getpid()
+    if (sysctl(mib, 4u, info.ptr, size.ptr, null, 0u) != 0) return false
+    (info.kp_proc.p_flag and P_TRACED) != 0
 }

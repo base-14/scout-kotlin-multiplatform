@@ -13,6 +13,7 @@ import io.base14.scout.android.instrumentation.ScreenInstrumentation
 import io.base14.scout.android.instrumentation.ScreenTracker
 import io.base14.scout.android.instrumentation.StartupInstrumentation
 import io.base14.scout.android.instrumentation.TapInstrumentation
+import io.base14.scout.android.instrumentation.UncleanExitInstrumentation
 import io.base14.scout.core.ScoutConfig
 import io.base14.scout.core.ScoutCore
 
@@ -29,6 +30,7 @@ internal object ScoutInstrumentation {
         if (config.enableCrashTracking) safe { CrashInstrumentation(core).install() }
         if (config.enableAnrTracking) safe { AnrInstrumentation(core).install() }
         if (config.enableCrashTracking) safe { NativeCrashHandler(app, core).install() }
+        if (config.enableCrashTracking) safe { UncleanExitInstrumentation(app, core).install() }
         if (config.enableJankTracking) safe { JankInstrumentation(app, core).install() }
         if (config.enableTapTracking) safe { TapInstrumentation(app, core).install() }
         if (config.enableMetrics) safe { ScoutMetrics(core).install() }
@@ -41,6 +43,15 @@ internal object ScoutInstrumentation {
         config: ScoutConfig,
     ) {
         if (config.enableCrashTracking) safe { ExitInfoInstrumentation(app, core).install() }
+    }
+
+    /** After [installExitInfoFallback] and the crash replays, so the deaths they reported are known. */
+    fun reportUncleanExit(
+        app: Application,
+        core: ScoutCore,
+        config: ScoutConfig,
+    ) {
+        if (config.enableCrashTracking) safe { UncleanExitInstrumentation(app, core).reportUncleanExit() }
     }
 
     private inline fun safe(block: () -> Unit) {

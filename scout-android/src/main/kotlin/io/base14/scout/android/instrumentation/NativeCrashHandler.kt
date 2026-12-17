@@ -26,7 +26,7 @@ internal class NativeCrashHandler(private val app: Application, private val core
         }
         // Kept until an enabled point when this launch starts disabled.
         core.runWhenEnabled { drainPending() }
-        runCatching { nativeInstall(crashFile.absolutePath, imagesFile.absolutePath) }
+        runCatching { nativeInstall(crashFile.absolutePath, imagesFile.absolutePath) }.onSuccess { installed = true }
     }
 
     private fun drainPending() {
@@ -116,6 +116,8 @@ internal class NativeCrashHandler(private val app: Application, private val core
         }
 
         core.emit(ScoutSpans.NATIVE_CRASH, attrs, errorMessage = "Native crash ($signalName)")
+        @Suppress("DEPRECATION")
+        core.nativeCrashesCapturedThisLaunch++
         // Exit info finds this death already reported, whether the OS recorded it as a native
         // crash or, as it can when the handler re-raises the signal, as a JVM crash.
         core.markCrashReported(crashedAt.takeIf { it > 0 } ?: epochMillis())
@@ -154,14 +156,27 @@ internal class NativeCrashHandler(private val app: Application, private val core
         imagesPath: String,
     )
 
-    private companion object {
+    companion object {
+        /**
+         * True while the signal handler is writing a crash report (the main thread may be stopped
+         * in it), for at most 10 s, in case a chained handler recovers and the process lives on.
+         */
+        fun handlingCrash(): Boolean = installed && runCatching { nativeIsHandling() }.getOrDefault(false)
+
+        @Volatile private var installed = false
+
+        @JvmStatic
+        private external fun nativeIsHandling(): Boolean
+
         const val PENDING_CRASH = "scout_native_crash.pending."
         const val PENDING_IMAGES = "scout_native_images.pending."
 
-        val loaded: Boolean =
+        // Lazy, so the ANR watchdog's [handlingCrash] doesn't load the library when crash tracking is off.
+        val loaded: Boolean by lazy {
             runCatching {
                 System.loadLibrary("scout_crash")
                 true
             }.getOrDefault(false)
+        }
     }
 }

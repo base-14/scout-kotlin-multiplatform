@@ -26,6 +26,8 @@ interface KeyValueStore {
     fun remove(key: String)
 
     fun putStringDurable(key: String, value: String) = putString(key, value)
+
+    fun removeDurable(key: String) = remove(key)
 }
 
 class InMemoryKeyValueStore : KeyValueStore {

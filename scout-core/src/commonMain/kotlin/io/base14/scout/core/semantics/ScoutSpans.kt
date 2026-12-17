@@ -10,6 +10,9 @@ object ScoutSpans {
     const val HTTP_REQUEST = "http.request"
     const val ERROR = "error"
     const val APP_CRASH = "app_crash"
+
+    /** The previous process died in the foreground; no crash handler reported it. Not error-class. */
+    const val APP_UNCLEAN_EXIT = "app_unclean_exit"
     const val NATIVE_CRASH = "native_crash"
     const val ANR = "anr"
     const val LONG_TASK = "long_task"

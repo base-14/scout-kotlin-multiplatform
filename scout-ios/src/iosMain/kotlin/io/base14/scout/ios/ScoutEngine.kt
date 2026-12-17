@@ -5,6 +5,7 @@ import io.base14.scout.core.ScoutConfig
 import io.base14.scout.core.ScoutCore
 import io.base14.scout.core.bridge.BridgeCodec
 import io.base14.scout.core.export.ScoutLogLevel
+import io.base14.scout.core.platform.epochMillis
 import io.base14.scout.core.platform.epochNanos
 import io.base14.scout.core.platform.randomUuidString
 import io.base14.scout.core.semantics.ScoutAttributes
@@ -162,6 +163,10 @@ object ScoutEngine {
             store = IosKeyValueStore(),
             httpClient = HttpClient(Darwin),
             platformResourceAttributes = iosResourceAttributes(),
+            cacheDirPath = null,
+            clock = { epochMillis() },
+            processFacts = iosProcessFacts(),
+            markerStore = IosKeyValueStore(),
         )
         core = created
         IosDynamicAttributes.enableMonitoring()
@@ -175,6 +180,8 @@ object ScoutEngine {
         if (effective.enableCrashTracking) {
             created.runWhenEnabled {
                 runCatching { IosCrashReporter.drainPending() }
+                // After the drain, so a death KSCrash just reported isn't reported again.
+                runCatching { created.takeUncleanExit()?.let { created.emitUncleanExit(it) } }
                 // After the drain, so MetricKit copies of the crashes it just reported are recognised.
                 runCatching { IosMetricKitSubscriber.start() }
             }
@@ -211,6 +218,12 @@ object ScoutEngine {
         signal: Int?,
         terminationReason: String?,
     ): Boolean = core?.absorbMetricKitCopy(windowBegin, windowEnd, buildVersion, signal, terminationReason) ?: false
+
+    internal fun metricKitSessionAttrs(windowBegin: Long, windowEnd: Long): Map<String, Any> =
+        core?.metricKitSessionAttrs(windowBegin, windowEnd) ?: emptyMap()
+
+    internal fun crashTimeSessionAttrs(rawTimestamp: String?): Map<String, Any> =
+        core?.crashTimeSessionAttrs(rawTimestamp) ?: emptyMap()
 
     private var currentScreenSpan: ScoutCore.ScoutSpan? = null
     private var currentScreenName: String? = null
@@ -355,20 +368,33 @@ object ScoutEngine {
         return if (match) span.traceparent else null
     }
 
-    fun reportNativeCrash(attributes: Map<String, String>) {
+    fun reportNativeCrash(attributes: Map<String, String>) = reportNativeCrash(attributes, emptyMap(), null)
+
+    /**
+     * [sessionAttrs] place the crash in the session it happened in (and say so), [startNanos] at
+     * the time it happened when that is known only now.
+     */
+    internal fun reportNativeCrash(attributes: Map<String, String>, sessionAttrs: Map<String, Any>, startNanos: Long?) {
         val attrs = LinkedHashMap<String, Any>(attributes)
         // The crash killed the previous session, so use that session's persisted breadcrumb trail.
         attrs[ScoutAttributes.BREADCRUMBS] = previousBreadcrumbsJson()
         core?.lastPersistedScreenName()?.let { attrs[ScoutAttributes.SCREEN_NAME] = it }
+        attrs.putAll(sessionAttrs)
+        val start = startNanos ?: epochNanos()
         core?.emit(
             name = ScoutSpans.NATIVE_CRASH,
             attributes = attrs,
+            startNanos = start,
+            endNanos = start,
             errorMessage = attributes[ScoutAttributes.ERROR_MESSAGE] ?: "native crash",
         )
     }
 
-    /** App-level crash span (parity with Android's app_crash), emitted from the drained crash report. */
-    fun reportAppCrash(attributes: Map<String, String>) {
+    /** The app_crash sibling of a KSCrash report, as releases before 0.1.15 sent it (kept for their filters). */
+    @Deprecated("Crashes are reported as native_crash; app_crash is the KSCrash report's legacy sibling.")
+    fun reportAppCrash(attributes: Map<String, String>) = emitAppCrashSibling(attributes)
+
+    internal fun emitAppCrashSibling(attributes: Map<String, String>) {
         val attrs = LinkedHashMap<String, Any>(attributes)
         attrs[ScoutAttributes.ERROR_ID] = randomUuidString()
         attrs[ScoutAttributes.ERROR_HANDLED] = "false"
@@ -383,21 +409,59 @@ object ScoutEngine {
         )
     }
 
-    fun reportAnr(durationMs: Long, mainThreadStack: String) {
-        core?.addBreadcrumb("anr", "App not responding: ${durationMs}ms")
+    /** A hang the in-process watchdog saw (Swift `AppHangWatchdog`). */
+    fun reportAnr(durationMs: Long, mainThreadStack: String) = reportAnr(durationMs, mainThreadStack, null)
+
+    /**
+     * A hang the in-process watchdog saw. [binaryImagesJson] lists the images the stack's frames
+     * fall in (uuid, load address, path), so the stack can be symbolicated against dSYMs.
+     */
+    fun reportAnr(durationMs: Long, mainThreadStack: String, binaryImagesJson: String?) {
+        val c = core ?: return
+        c.addBreadcrumb("anr", "App not responding: ${durationMs}ms")
+        val attrs = anrAttributes(durationMs, mainThreadStack, "watchdog")
+        binaryImagesJson?.takeIf { it.isNotEmpty() }?.let { attrs[ScoutAttributes.ANR_BINARY_IMAGES_JSON] = it }
+        attrs[ScoutAttributes.BREADCRUMBS] = breadcrumbsJson()
+        currentScreenName?.let { attrs[ScoutAttributes.SCREEN_NAME] = it }
+        c.emit(
+            name = ScoutSpans.ANR,
+            attributes = attrs,
+            errorMessage = "Application Not Responding",
+        )
+        // So MetricKit's report of this hang, a launch or more later, isn't counted again.
+        c.flushAfterInProcessAnr(epochMillis() - durationMs, durationMs)
+    }
+
+    /**
+     * A MetricKit hang diagnostic, delivered a launch or more later. Dropped when the watchdog
+     * already reported it; otherwise placed in the session and at the time it happened, as far as
+     * the payload window tells. Carries MetricKit's call stack tree JSON as its stack.
+     */
+    internal fun reportMetricKitHang(durationMs: Long, callStackTreeJson: String, windowBegin: Long, windowEnd: Long) {
+        val c = core ?: return
+        if (c.absorbMetricKitHang(windowBegin, windowEnd, durationMs)) return
+        val attrs = anrAttributes(durationMs, callStackTreeJson, "metric_kit")
+        attrs["anr.timestamp_source"] = "metric_kit_payload_begin"
+        attrs.putAll(c.metricKitSessionAttrs(windowBegin, windowEnd))
+        val start = windowBegin * 1_000_000L
+        c.emit(
+            name = ScoutSpans.ANR,
+            attributes = attrs,
+            startNanos = start,
+            endNanos = start + durationMs * 1_000_000L,
+            errorMessage = "Application Not Responding",
+        )
+    }
+
+    private fun anrAttributes(durationMs: Long, stack: String, source: String): LinkedHashMap<String, Any> {
         val attrs = LinkedHashMap<String, Any>()
         attrs[ScoutAttributes.CRASH_TYPE] = "anr"
         attrs[ScoutAttributes.ERROR_MESSAGE] = "Application Not Responding"
         attrs[ScoutAttributes.ANR_DURATION] = (durationMs / 1000.0).toString()
         attrs[ScoutAttributes.ANR_THRESHOLD] = ((core?.config?.anrThresholdMs ?: 5000L) / 1000.0).toString()
-        attrs[ScoutAttributes.ANR_MAIN_THREAD_STACK] = mainThreadStack
-        attrs[ScoutAttributes.BREADCRUMBS] = breadcrumbsJson()
-        currentScreenName?.let { attrs[ScoutAttributes.SCREEN_NAME] = it }
-        core?.emit(
-            name = ScoutSpans.ANR,
-            attributes = attrs,
-            errorMessage = "Application Not Responding",
-        )
+        attrs[ScoutAttributes.ANR_MAIN_THREAD_STACK] = stack
+        attrs[ScoutAttributes.ANR_SOURCE] = source
+        return attrs
     }
 
     fun reportError(type: String, message: String, stackTrace: String) {

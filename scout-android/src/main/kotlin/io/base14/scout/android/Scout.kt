@@ -5,10 +5,12 @@ import android.content.Context
 import io.base14.scout.android.instrumentation.CrashInstrumentation
 import io.base14.scout.android.instrumentation.ScreenTracker
 import io.base14.scout.android.internal.AndroidKeyValueStore
+import io.base14.scout.android.internal.CrossProcessOwner
 import io.base14.scout.android.internal.DeviceResources
 import io.base14.scout.android.internal.ScoutInstrumentation
 import io.base14.scout.android.internal.createScoutHttpClient
 import io.base14.scout.core.PendingEnabled
+import io.base14.scout.core.ProcessFacts
 import io.base14.scout.core.ScoutConfig
 import io.base14.scout.core.ScoutCore
 import io.base14.scout.core.export.ScoutLogLevel
@@ -54,6 +56,10 @@ object Scout {
                     httpClient = createScoutHttpClient(effective.effectiveExportIntervalSeconds + 35L),
                     platformResourceAttributes = DeviceResources.collect(application),
                     cacheDirPath = application.cacheDir.absolutePath,
+                    clock = { System.currentTimeMillis() },
+                    processFacts = processFacts(application),
+                    // Its own small file, so a foreground change never rewrites scout_rum.
+                    markerStore = AndroidKeyValueStore(application, "scout_marker"),
                 )
             core = created
             runCatching { ScoutBridge.resolveOnInit(application, created, effective.role) }
@@ -65,6 +71,7 @@ object Scout {
                 runCatching { created.replayPendingCrash() }
                 runCatching { created.resurrectRootSpan() }
                 runCatching { ScoutInstrumentation.installExitInfoFallback(application, created, effective) }
+                runCatching { ScoutInstrumentation.reportUncleanExit(application, created, effective) }
             }
         }
     }
@@ -352,4 +359,25 @@ object Scout {
     }
 
     internal fun coreInternal(): ScoutCore? = core
+
+    /** Null outside the main process: only the main process keeps the foreground marker. */
+    private fun processFacts(app: Application): ProcessFacts? {
+        if (!CrossProcessOwner.isMainProcess(app)) return null
+        return ProcessFacts(
+            pid = android.os.Process.myPid(),
+            processName = app.packageName,
+            // Derived from the wall clock: a clock change of over a minute reads as a reboot, and
+            // that launch's unclean exit is missed. Acceptable; it never causes a false one.
+            bootMillis = System.currentTimeMillis() - android.os.SystemClock.elapsedRealtime(),
+            appBuild = runCatching { appBuild(app) }.getOrNull(),
+            debugged = android.os.Debug.isDebuggerConnected() || android.os.Debug.waitingForDebugger(),
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun appBuild(app: Application): String {
+        val pi = app.packageManager.getPackageInfo(app.packageName, 0)
+        val code = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) pi.longVersionCode else pi.versionCode.toLong()
+        return code.toString()
+    }
 }
