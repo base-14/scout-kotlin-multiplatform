@@ -24,6 +24,8 @@ final class AppHangWatchdog {
     /// After a sleep that overran: when this thread ran again, and until when to hold off.
     private var stalledAtNs: UInt64 = 0
     private var graceUntilNs: UInt64 = 0
+    /// The heartbeat the last grace was given for: one grace per heartbeat (see the loop).
+    private var graceHeartbeatNs: UInt64?
     /// How much later than asked a sleep may end before this thread counts as stalled.
     private var stallSlackMs: Double = 1000
     private var pausedAtNs: UInt64 = 0
@@ -57,6 +59,7 @@ final class AppHangWatchdog {
             guard let self else { return }
             self.lastHeartbeatNs = DispatchTime.now().uptimeNanoseconds
             self.graceUntilNs = 0
+            self.graceHeartbeatNs = nil
             self.paused = false
         }
         #endif
@@ -79,14 +82,18 @@ final class AppHangWatchdog {
             let sleptFromNs = DispatchTime.now().uptimeNanoseconds
             Thread.sleep(forTimeInterval: pollIntervalMs / 1000.0)
             let nowNs = DispatchTime.now().uptimeNanoseconds
-            if Double(nowNs &- sleptFromNs) / 1_000_000.0 > pollIntervalMs * 2 + stallSlackMs {
+            let heartbeatNs = lastHeartbeatNs
+            if Double(nowNs &- sleptFromNs) / 1_000_000.0 > pollIntervalMs * 2 + stallSlackMs,
+               heartbeatNs != graceHeartbeatNs {
                 // This thread didn't run either (the process was suspended or stopped, or the CPU
                 // starved it), so the main thread may simply not have had a turn: give it one
-                // threshold's time to answer before judging.
+                // threshold's time to answer before judging. Once per heartbeat: under steady
+                // starvation every sleep overruns, and a grace renewed each time would never let
+                // a main thread that stopped answering be judged. Mirrors the engine's HangDetector.
                 stalledAtNs = nowNs
                 graceUntilNs = nowNs &+ UInt64(thresholdMs * 1_000_000)
+                graceHeartbeatNs = heartbeatNs
             }
-            let heartbeatNs = lastHeartbeatNs
             // Still waiting for the main thread's first answer since the stall. If it doesn't
             // answer within the grace period, the raw time since its last answer is judged.
             if nowNs < graceUntilNs && heartbeatNs < stalledAtNs { continue }

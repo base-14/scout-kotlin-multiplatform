@@ -34,18 +34,10 @@ internal class IosAnrWatchdog(
     private val running = AtomicInt(0)
     private val paused = AtomicInt(0)
     private val lastHeartbeatMs = AtomicLong(0)
-    private val inHang = AtomicInt(0)
-    private val pollIntervalMs: Long = maxOf(200L, thresholdMs / 5)
-
-    /** How much later than asked a sleep may end before this thread counts as stalled. */
-    private val stallSlackMs: Long = minOf(1_000L, thresholdMs - 2 * pollIntervalMs).coerceAtLeast(pollIntervalMs / 2)
-    private var pausedAtMs: Long = 0
+    private val pausedAtMs = AtomicLong(0)
+    private val detector = HangDetector(thresholdMs)
+    private val pollIntervalMs: Long = detector.pollIntervalMs
     private var mainThreadPort: platform.darwin.thread_t = 0u
-    private var hangStartMs: Long = 0
-
-    /** After a sleep that overran: when this thread ran again, and until when to hold off. */
-    private var stalledAtMs: Long = 0
-    private var graceUntilMs: Long = 0
 
     private fun nowMs(): Long = (NSProcessInfo.processInfo.systemUptime * 1000.0).toLong()
 
@@ -67,55 +59,42 @@ internal class IosAnrWatchdog(
      * suspends it there, and the time it spends suspended is no hang.
      */
     fun pause() {
-        pausedAtMs = nowMs()
+        pausedAtMs.value = nowMs()
         paused.value = 1
     }
 
     /** Checks again from now (call on will-enter-foreground). */
     fun resume() {
         lastHeartbeatMs.value = nowMs()
-        graceUntilMs = 0
         paused.value = 0
     }
 
     private fun loop() {
+        var wasPaused = false
         while (running.value == 1) {
             if (paused.value == 1) {
-                // Paused on the main thread, so a hang this watchdog saw had ended by then.
-                if (inHang.compareAndSet(1, 0)) listener.ended(pausedAtMs - hangStartMs)
+                if (!wasPaused) {
+                    wasPaused = true
+                    detector.paused(pausedAtMs.value)?.let(::deliver)
+                }
                 usleep((pollIntervalMs * 1000).toUInt())
                 continue
             }
+            wasPaused = false
             dispatch_async(dispatch_get_main_queue()) {
                 lastHeartbeatMs.value = nowMs()
             }
             val sleptFrom = nowMs()
             usleep((pollIntervalMs * 1000).toUInt())
-            val now = nowMs()
-            if (now - sleptFrom > pollIntervalMs * 2 + stallSlackMs) {
-                // This thread didn't run either (the process was suspended or stopped, or the CPU
-                // starved it), so the main thread may simply not have had a turn: give it one
-                // threshold's time to answer before judging.
-                stalledAtMs = now
-                graceUntilMs = now + thresholdMs
-            }
-            val heartbeat = lastHeartbeatMs.value
-            // Still waiting for the main thread's first answer since the stall. If it doesn't
-            // answer within the grace period, the raw time since its last answer is judged.
-            if (now < graceUntilMs && heartbeat < stalledAtMs) continue
-            val elapsedMs = now - heartbeat
-            if (elapsedMs >= thresholdMs) {
-                if (inHang.compareAndSet(0, 1)) {
-                    // Not before the stall: the main thread may have had no turn during it.
-                    hangStartMs = maxOf(heartbeat, stalledAtMs)
-                    listener.started(now - hangStartMs, IosThreadBacktrace.capture(mainThreadPort))
-                } else {
-                    listener.continues(now - hangStartMs)
-                }
-            } else if (inHang.compareAndSet(1, 0)) {
-                // The heartbeats queued during the hang ran as soon as it ended.
-                listener.ended(heartbeat - hangStartMs)
-            }
+            detector.check(sleptFrom, nowMs(), lastHeartbeatMs.value)?.let(::deliver)
+        }
+    }
+
+    private fun deliver(event: HangDetector.Event) {
+        when (event) {
+            is HangDetector.Event.Started -> listener.started(event.elapsedMs, IosThreadBacktrace.capture(mainThreadPort))
+            is HangDetector.Event.Continues -> listener.continues(event.elapsedMs)
+            is HangDetector.Event.Ended -> listener.ended(event.durationMs)
         }
     }
 }
