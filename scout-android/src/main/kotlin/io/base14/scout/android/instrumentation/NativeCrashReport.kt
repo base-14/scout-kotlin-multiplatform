@@ -15,9 +15,11 @@ internal class NativeCrashReport(
     val threadName: String?,
     /** What `android_set_abort_message` stored before a SIGABRT (Android 10+). */
     val abortMessage: String?,
-    /** `#NN pc 0x...` lines; #00 is the pc the signal context saved, when the report has one. */
+    /**
+     * `#NN pc 0x...` lines; #00 is the pc the signal context saved, when the report has one.
+     */
     val frames: List<String>,
-    /** Frames of Scout's own signal handler (and the kernel's signal trampoline) dropped from the top. */
+    /** Unwound frames dropped: Scout's own signal handler, the signal chain and the kernel's trampoline. */
     val handlerFramesSkipped: Int,
     /** True when the unwind stopped at the crashing frame and its caller was taken from lr. */
     val callerFromLinkRegister: Boolean,
@@ -36,6 +38,9 @@ internal class NativeCrashReport(
             var threadName: String? = null
             var abortMessage: String? = null
             val pcs = ArrayList<Long>()
+            // The handler's own lines for the mappings holding pc and lr (the maps copy is capped).
+            var pcMapLine: String? = null
+            var lrMapLine: String? = null
             val memoryMap = StringBuilder()
             var inMaps = false
 
@@ -66,6 +71,8 @@ internal class NativeCrashReport(
                             val (k, v) = it.split("=", limit = 2)
                             registers[k] = v
                         }
+                    line.startsWith("map_pc ") -> pcMapLine = line.removePrefix("map_pc ")
+                    line.startsWith("map_lr ") -> lrMapLine = line.removePrefix("map_lr ")
                     line.startsWith("#") -> parseHex(line.substringAfter(" pc ", ""))?.let { pcs.add(it) }
                 }
             }
@@ -75,18 +82,34 @@ internal class NativeCrashReport(
             // Under "pc" on every architecture, where the crash view and symbolicate-api's
             // crashing_pc read it; x86 names it rip / eip.
             if (crashPc != null && "pc" !in registers) registers["pc"] = "0x" + crashPc.toULong().toString(16)
+            // x86 has no link register.
+            val lr = registers["lr"]?.let(::parseHex)?.let { untagReturnAddress(it, registers) }
             // The unwind starts inside Scout's handler: its frames, the signal chain's and the
-            // kernel's sigreturn trampoline come before the frame that crashed, whose pc is the
-            // one the signal context saved. Frame #00 is always that pc: without a matching
-            // frame (an unwind that never crossed the signal frame) it is put in front, and the
-            // unwound frames are kept after it.
+            // kernel's sigreturn trampoline (__restore_rt on x86) come before the frame that
+            // crashed, whose pc is the one the signal context saved, so the stack starts there.
+            // Without a matching frame the unwind never crossed the signal frame (a call through
+            // a null function pointer leaves pc at 0, where there is nothing to unwind from): all
+            // it found is the handler's frames, so the stack is that pc and its caller from lr.
             val at = crashPc?.let { pcs.indexOf(it) } ?: -1
-            val skipped = if (at > 0) at else 0
-            val trimmed = ArrayList(pcs.subList(skipped, pcs.size))
-            if (crashPc != null && at < 0) trimmed.add(0, crashPc)
+            val trimmed: ArrayList<Long>
+            val skipped: Int
+            when {
+                crashPc == null -> {
+                    trimmed = ArrayList(pcs)
+                    skipped = 0
+                }
+                at < 0 -> {
+                    trimmed = arrayListOf(crashPc)
+                    skipped = pcs.size
+                }
+                else -> {
+                    trimmed = ArrayList(pcs.subList(at, pcs.size))
+                    skipped = at
+                }
+            }
             var fromLr = false
-            if (crashPc != null && trimmed.size == 1 && trimmed[0] == crashPc) {
-                callerFromLinkRegister(crashPc, registers["lr"]?.let(::parseHex), maps)?.let {
+            if (crashPc != null && trimmed.size == 1) {
+                callerFromLinkRegister(crashPc, lr, pcMapLine, lrMapLine, maps)?.let {
                     trimmed.add(it)
                     fromLr = true
                 }
@@ -102,34 +125,57 @@ internal class NativeCrashReport(
          * The crashing function's caller, when the unwinder stopped at the crashing frame (on
          * Android 10, a JNI function called from AOT-compiled code without unwind info). lr
          * holds the caller only until the function makes a call of its own, after which it points
-         * back into the function itself; so it is trusted only when it lies in another mapping.
+         * back into the function itself; so it is trusted only when it lies outside the crashing
+         * function's mapping. A pc of 0 (a call through a null pointer) has no mapping: lr is
+         * the return address of that call.
          */
         private fun callerFromLinkRegister(
             pc: Long,
             lr: Long?,
+            pcMapLine: String?,
+            lrMapLine: String?,
             maps: String,
         ): Long? {
             if (lr == null || lr == 0L || lr == pc) return null
-            val pcMap = mappingOf(pc, maps) ?: return null
-            val lrMap = mappingOf(lr, maps) ?: return null
-            return if (pcMap != lrMap) lr else null
+            if (pc == 0L) return lr
+            val pcMap = pcMapLine?.let(::rangeOf)?.takeIf { contains(it, pc) } ?: mappingOf(pc, maps) ?: return null
+            val lrMap = lrMapLine?.let(::rangeOf)?.takeIf { contains(it, lr) } ?: mappingOf(lr, maps)
+            return if (lrMap != pcMap) lr else null
         }
 
-        /** The `/proc/self/maps` range holding [address], as "start-end". */
+        /**
+         * A return address as code: without the pointer-authentication bits arm64 may sign it
+         * with (user addresses are below 2^48), or the Thumb bit on 32-bit arm.
+         */
+        private fun untagReturnAddress(
+            address: Long,
+            registers: Map<String, String>,
+        ): Long =
+            when {
+                "x0" in registers -> address and 0x0000_FFFF_FFFF_FFFFL
+                "r0" in registers -> address and 1L.inv()
+                else -> address
+            }
+
+        private fun rangeOf(line: String): Pair<Long, Long>? {
+            val range = line.substringBefore(' ')
+            val dash = range.indexOf('-')
+            if (dash <= 0) return null
+            val lo = parseHex(range.substring(0, dash)) ?: return null
+            val hi = parseHex(range.substring(dash + 1)) ?: return null
+            return lo to hi
+        }
+
+        private fun contains(
+            range: Pair<Long, Long>,
+            address: Long,
+        ) = address.toULong() >= range.first.toULong() && address.toULong() < range.second.toULong()
+
+        /** The `/proc/self/maps` range holding [address]. */
         private fun mappingOf(
             address: Long,
             maps: String,
-        ): String? {
-            for (line in maps.lineSequence()) {
-                val range = line.substringBefore(' ')
-                val dash = range.indexOf('-')
-                if (dash <= 0) continue
-                val lo = parseHex(range.substring(0, dash)) ?: continue
-                val hi = parseHex(range.substring(dash + 1)) ?: continue
-                if (address.toULong() >= lo.toULong() && address.toULong() < hi.toULong()) return range
-            }
-            return null
-        }
+        ): Pair<Long, Long>? = maps.lineSequence().mapNotNull(::rangeOf).firstOrNull { contains(it, address) }
 
         private fun parseHex(s: String): Long? =
             s.trim().removePrefix("0x").takeIf { it.isNotEmpty() }?.let { runCatching { it.toULong(16).toLong() }.getOrNull() }

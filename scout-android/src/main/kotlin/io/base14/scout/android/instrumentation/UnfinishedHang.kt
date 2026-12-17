@@ -6,8 +6,8 @@ import org.json.JSONObject
 /**
  * A hang the ANR watchdog saw that hasn't ended yet. It is reported when the main thread answers
  * again, with its whole length; until then it is saved, so a hang the app doesn't survive (the
- * OS or the user kills it) is reported on the next launch, up to when it was last seen hung.
- * The same model as scout-ios's PendingHang and scout-react's saved hang.
+ * OS or the user kills it) is reported on the next launch, up to when it was last seen hung; so
+ * is one that ended but whose report wasn't delivered before the app died. The same model as scout-ios's PendingHang and scout-react's saved hang.
  */
 internal data class UnfinishedHang(
     /** When the main thread was last known to answer before the hang, epoch milliseconds. */
@@ -21,6 +21,8 @@ internal data class UnfinishedHang(
     val screenName: String,
     /** The process that hung, which ties it to that process's ANR exit record. */
     val pid: Int,
+    /** It ended (the main thread answered); kept only until its report is delivered. */
+    val recovered: Boolean = false,
 ) {
     val durationMs: Long get() = lastSeenMillis - startMillis
 
@@ -33,6 +35,7 @@ internal data class UnfinishedHang(
             .put("threads", threadsJson)
             .put("screen", screenName)
             .put("pid", pid)
+            .put("recovered", recovered)
 
     companion object {
         /** Hangs kept for later launches (a launch can start disabled); older ones are dropped. */
@@ -50,6 +53,7 @@ internal data class UnfinishedHang(
                 o.optString("threads", "[]"),
                 o.optString("screen", ""),
                 o.optInt("pid", 0),
+                o.optBoolean("recovered", false),
             )
         }
 

@@ -412,8 +412,24 @@ class ScoutCore(
         startMillis: Long,
         durationMs: Long,
         pid: Int? = null,
+    ) = flushAfterInProcessAnr(startMillis, durationMs, pid) {}
+
+    /**
+     * As [flushAfterInProcessAnr]; [onDelivered] runs once the span is out (off the caller's
+     * thread), or at once when no span is sent (disabled, or a session sampled out). It doesn't
+     * run when the export fails, so a caller keeping the report for a retry keeps it.
+     */
+    @HiddenFromObjC
+    fun flushAfterInProcessAnr(
+        startMillis: Long,
+        durationMs: Long,
+        pid: Int?,
+        onDelivered: () -> Unit,
     ) {
-        if (!isEnabled || !shouldEmit(ScoutSpans.ANR, sessionManager.sampled())) return
+        if (!isEnabled || !shouldEmit(ScoutSpans.ANR, sessionManager.sampled())) {
+            runCatching { onDelivered() }
+            return
+        }
         hangLock.withLock {
             lastHangStart = startMillis
             lastHangRecoveredAt = null
@@ -431,6 +447,7 @@ class ScoutCore(
                 }
             if (delivered) {
                 recordInProcessHang(InProcessHangs.Hang(startMillis, durationMs, pid))
+                runCatching { onDelivered() }
             }
         }
     }
@@ -1276,7 +1293,12 @@ class ScoutCore(
 
     /** Replays crashes persisted by an earlier enabled run. While disabled they are kept for later. */
     fun replayPendingCrash() {
-        if (!isEnabled) return
+        replayPendingCrashes()
+    }
+
+    /** As [replayPendingCrash]; how many crash reports it found to replay. */
+    fun replayPendingCrashes(): Int {
+        if (!isEnabled) return 0
         val payloads = ArrayList<String>()
         store.getString(KEY_PENDING_CRASH)?.let {
             store.remove(KEY_PENDING_CRASH)
@@ -1293,6 +1315,7 @@ class ScoutCore(
             }
         }
         for (raw in payloads) replayCrashPayload(raw)
+        return payloads.size
     }
 
     private fun replayCrashPayload(raw: String) {

@@ -61,18 +61,95 @@ class NativeCrashReportTest {
     }
 
     @Test
-    fun withoutAMatchingPcTheCrashingPcIsPutFirstAndTheStackKept() {
+    fun withoutAMatchingPcTheStackIsThePcAndNotTheHandlersFrames() {
+        // No lr mapping known and pc's mapping unknown: lr can't be trusted, the pc stands alone.
         val r =
             NativeCrashReport.parse(
                 """
                 signal 11 SIGSEGV code 1 fault_addr 0x0
-                registers pc=0x1234 lr=0x5678
+                registers x0=0x0 pc=0x1234 lr=0x5678
                 #00 pc 0x10
                 #01 pc 0x20
                 """.trimIndent(),
             )
-        assertEquals(listOf("#00 pc 0x1234", "#01 pc 0x10", "#02 pc 0x20"), r.frames)
-        assertEquals(0, r.handlerFramesSkipped)
+        assertEquals(listOf("#00 pc 0x1234"), r.frames)
+        assertEquals(2, r.handlerFramesSkipped)
+    }
+
+    @Test
+    fun aCallThroughANullPointerShowsTheCallerFromLr() {
+        val r =
+            NativeCrashReport.parse(
+                """
+                signal 11 SIGSEGV code 1 fault_addr 0x0
+                registers x0=0x0 pc=0x0 lr=0x762b3516ac
+                #00 pc 0x7623ef0f74
+                #01 pc 0x56f0a5acbc
+                #02 pc 0x771c742638
+                """.trimIndent(),
+            )
+        assertEquals(listOf("#00 pc 0x0", "#01 pc 0x762b3516ac"), r.frames)
+        assertEquals(3, r.handlerFramesSkipped)
+        assertTrue(r.callerFromLinkRegister)
+    }
+
+    @Test
+    fun lrLosesItsPointerAuthenticationBits() {
+        val r =
+            NativeCrashReport.parse(
+                """
+                signal 11 SIGSEGV code 1 fault_addr 0x0
+                registers x0=0x0 pc=0x0 lr=0x3d00762b3516ac
+                """.trimIndent(),
+            )
+        assertEquals(listOf("#00 pc 0x0", "#01 pc 0x762b3516ac"), r.frames)
+    }
+
+    @Test
+    fun a32BitThumbLrLosesItsThumbBit() {
+        val r =
+            NativeCrashReport.parse(
+                """
+                signal 11 SIGSEGV code 1 fault_addr 0x0
+                registers pc=0x0 lr=0xe1a2b3c5 r0=0x1
+                """.trimIndent(),
+            )
+        assertEquals(listOf("#00 pc 0x0", "#01 pc 0xe1a2b3c4"), r.frames)
+    }
+
+    @Test
+    fun theHandlersMappingLinesDecideWhenTheMapsCopyWasCut() {
+        // pc's and lr's mappings are missing from the (capped) maps block; the handler's own
+        // lines say they differ.
+        val r =
+            NativeCrashReport.parse(
+                """
+                signal 11 SIGSEGV code 1 fault_addr 0x0
+                registers x0=0x0 pc=0x762b3516ac lr=0x7630811854
+                #00 pc 0x7623ef0f74
+                #01 pc 0x762b3516ac
+                map_pc 762b350000-762b352000 r-xp 006fb000 fd:05 123 /data/app/confetti/base.apk
+                map_lr 76307ef000-7630816000 r-xp 00065000 fd:05 456 /data/app/confetti/oat/arm64/base.odex
+                maps_begin
+                10-20 r-xp 0 0 0 /a.so
+                maps_end
+                """.trimIndent(),
+            )
+        assertEquals(listOf("#00 pc 0x762b3516ac", "#01 pc 0x7630811854"), r.frames)
+    }
+
+    @Test
+    fun lrOutsidePcsMappingIsTrustedEvenWhenItsOwnMappingIsUnknown() {
+        val r =
+            NativeCrashReport.parse(
+                """
+                signal 11 SIGSEGV code 1 fault_addr 0x0
+                registers x0=0x0 pc=0x762b3516ac lr=0x7630811854
+                #00 pc 0x762b3516ac
+                map_pc 762b350000-762b352000 r-xp 006fb000 fd:05 123 /data/app/confetti/base.apk
+                """.trimIndent(),
+            )
+        assertEquals(listOf("#00 pc 0x762b3516ac", "#01 pc 0x7630811854"), r.frames)
     }
 
     @Test
