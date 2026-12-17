@@ -35,6 +35,9 @@ internal class NativeCrashHandler(private val app: Application, private val core
             val slot = file.name.removePrefix(PENDING_CRASH)
             runCatching { drainPrevious(file, File(app.cacheDir, "$PENDING_IMAGES$slot")) }
         }
+        // The report files are gone now; until the batch is exported the crash lives only in
+        // memory, and a launch that dies within the export interval would lose it.
+        if (pending.isNotEmpty()) core.forceFlush()
     }
 
     private fun drainPrevious(
