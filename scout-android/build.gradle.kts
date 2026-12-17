@@ -89,6 +89,7 @@ dependencies {
     compileOnly("androidx.compose.ui:ui:1.7.6") // for Compose semantics tap resolution
 
     testImplementation(libs.kotlin.test)
+    testImplementation("org.json:json:20240303") // android.jar's org.json is a stub in JVM tests
 
     // Instrumented (on-device) tests — real Android runtime + a local OTLP sink.
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
