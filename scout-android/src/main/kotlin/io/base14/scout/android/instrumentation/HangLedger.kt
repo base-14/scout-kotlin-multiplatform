@@ -91,7 +91,10 @@ internal class HangLedger(
 
     /**
      * The main thread answered: [hang] carries its whole length. Reported now; kept on disk,
-     * marked recovered, until its span is delivered.
+     * marked recovered, until its span is delivered. A span the periodic export sent just
+     * before the flush reads as undelivered (see ScoutCore.flushAfterInProcessAnr), so if the
+     * process then dies before another report clears it, it is sent again: rare, and a
+     * duplicate beats a loss.
      */
     fun ended(hang: UnfinishedHang) {
         val done = hang.copy(recovered = true)
@@ -141,8 +144,8 @@ internal class HangLedger(
                 if (sink.crashReportedBetween(hang.startMillis, hang.lastSeenMillis + SEEN_WRITE_INTERVAL_MS + DEATH_SLACK_MS)) continue
                 // The hang explains its process's death: no app_unclean_exit for it.
                 sink.noteDeathReported(hang.lastSeenMillis)
-                synchronized(lock) { replayed.add(hang) }
             }
+            synchronized(lock) { replayed.add(hang) }
             sink.emit(hang, live = false)
             sent++
         }
@@ -150,11 +153,21 @@ internal class HangLedger(
         return sent
     }
 
-    /** True when a hang replayed this launch is the one the OS killed [pid] for at [exitMillis]. */
+    /**
+     * True when a hang replayed this launch is the one the OS killed [pid] for at [exitMillis]:
+     * one the process died in, or one that ended shortly before the kill (the OS's ANR dialog
+     * outlives the hang; [RECOVERED_BEFORE_KILL_MS]).
+     */
     fun replayedHangCovers(
         pid: Int,
         exitMillis: Long,
-    ): Boolean = synchronized(lock) { replayed.any { it.pid == pid && exitMillis >= it.startMillis } }
+    ): Boolean =
+        synchronized(lock) {
+            replayed.any {
+                it.pid == pid && exitMillis >= it.startMillis &&
+                    (!it.recovered || exitMillis - it.lastSeenMillis <= RECOVERED_BEFORE_KILL_MS)
+            }
+        }
 
     companion object {
         const val KEY_HANG = "scout.anr.hang"
@@ -162,6 +175,9 @@ internal class HangLedger(
         const val KEY_RECOVERED = "scout.anr.recovered_hangs"
         const val KEY_UNFINISHED = "scout.anr.unfinished_hangs"
         const val SEEN_WRITE_INTERVAL_MS = 5_000L
+
+        /** An ANR kill this soon after a hang ended is that hang's. */
+        const val RECOVERED_BEFORE_KILL_MS = 10_000L
         private const val DEATH_SLACK_MS = 2_000L
     }
 }

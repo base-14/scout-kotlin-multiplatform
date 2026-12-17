@@ -43,10 +43,29 @@ class WatchdogTimerTest {
 
     @Test
     fun steadyStarvationIsJudgedByTheFullSilenceAfterOneGrace() {
-        // Every sleep takes 3 s: one grace, then the time since the ping is judged.
+        // Every sleep takes 3 s: one grace (its 2 s pause taken out), then the time since the
+        // ping is judged.
         val t = WatchdogTimer(poll, 1_000).apply { pinged(0) }
         val judgedAt = t.run(0, 60_000) { 3_000L }
-        assertEquals(6_000L, judgedAt, "re-granting grace on every oversleep would never judge it")
+        assertEquals(9_000L, judgedAt, "re-granting grace on every oversleep would never judge it")
+    }
+
+    @Test
+    fun aMainThreadThatAnswersTwoPollsAfterAPauseIsNotHung() {
+        // Frozen 30 s at the second poll; the main thread answers two polls after waking.
+        val t = WatchdogTimer(poll, 1_000).apply { pinged(0) }
+        var now = 0L
+        t.unanswered(now)
+        now += 30_000
+        t.slept(29_000, answered = false)
+        repeat(2) {
+            t.unanswered(now)
+            assertTrue(t.blockedMs < threshold, "judged hung ${t.blockedMs} ms at $now")
+            now += poll
+            t.slept(0, answered = false)
+        }
+        t.unanswered(now)
+        assertTrue(t.blockedMs < threshold, "the pause counted as a hang: ${t.blockedMs} ms")
     }
 
     @Test

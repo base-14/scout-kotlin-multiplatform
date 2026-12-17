@@ -417,7 +417,10 @@ class ScoutCore(
     /**
      * As [flushAfterInProcessAnr]; [onDelivered] runs once the span is out (off the caller's
      * thread), or at once when no span is sent (disabled, or a session sampled out). It doesn't
-     * run when the export fails, so a caller keeping the report for a retry keeps it.
+     * run when the export fails, so a caller keeping the report for a retry keeps it. Delivery is
+     * read from the exporter's counters, not the span: a span the periodic export sent before
+     * this flush leaves them unmoved and reads as not delivered, so such a caller can, rarely,
+     * send it twice.
      */
     @HiddenFromObjC
     fun flushAfterInProcessAnr(

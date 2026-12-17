@@ -126,8 +126,8 @@ internal class NativeCrashReport(
          * Android 10, a JNI function called from AOT-compiled code without unwind info). lr
          * holds the caller only until the function makes a call of its own, after which it points
          * back into the function itself; so it is trusted only when it lies outside the crashing
-         * function's mapping. A pc of 0 (a call through a null pointer) has no mapping: lr is
-         * the return address of that call.
+         * function's mapping and inside one. A pc of 0 (a call through a null pointer) has no
+         * mapping: lr is the return address of that call.
          */
         private fun callerFromLinkRegister(
             pc: Long,
@@ -138,6 +138,8 @@ internal class NativeCrashReport(
         ): Long? {
             if (lr == null || lr == 0L || lr == pc) return null
             if (pc == 0L) return lr
+            // The handler's own lines: no line for lr means it lies in no mapping at all.
+            if (pcMapLine != null && lrMapLine == null) return null
             val pcMap = pcMapLine?.let(::rangeOf)?.takeIf { contains(it, pc) } ?: mappingOf(pc, maps) ?: return null
             val lrMap = lrMapLine?.let(::rangeOf)?.takeIf { contains(it, lr) } ?: mappingOf(lr, maps)
             return if (lrMap != pcMap) lr else null
