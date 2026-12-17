@@ -36,8 +36,8 @@ internal class NativeCrashHandler(private val app: Application, private val core
             runCatching { drainPrevious(file, File(app.cacheDir, "$PENDING_IMAGES$slot")) }
         }
         // The report files are gone now; until the batch is exported the crash lives only in
-        // memory, and a launch that dies within the export interval would lose it.
-        if (pending.isNotEmpty()) core.forceFlush()
+        // memory. Counted for the one flush at the end of startup (see Scout.initialize).
+        replayedThisLaunch += pending.size
     }
 
     private fun drainPrevious(
@@ -103,8 +103,10 @@ internal class NativeCrashHandler(private val app: Application, private val core
         }
 
         // The abort message names the failure ("Thread suspension timed out: ..."), where the
-        // signal alone says only SIGABRT. The crash list still groups by crash.reason.
-        val message = parsed.abortMessage?.let { "Native crash ($signalName): ${it.lineSequence().first().take(200)}" }
+        // signal alone says only SIGABRT. The crash list still groups by crash.reason. Addresses
+        // and numbers are masked here, so one failure has one status message; the exact text is
+        // in crash.abort_message.
+        val message = parsed.abortMessage?.let { "Native crash ($signalName): ${statusText(it)}" }
         core.emit(ScoutSpans.NATIVE_CRASH, attrs, errorMessage = message ?: "Native crash ($signalName)")
         @Suppress("DEPRECATION")
         core.nativeCrashesCapturedThisLaunch++
@@ -112,6 +114,12 @@ internal class NativeCrashHandler(private val app: Application, private val core
         // crash or, as it can when the handler re-raises the signal, as a JVM crash.
         core.markCrashReported(crashedAt.takeIf { it > 0 } ?: epochMillis())
     }
+
+    private fun statusText(abortMessage: String): String =
+        abortMessage.lineSequence().first()
+            .replace(HEX, "0x…")
+            .replace(NUMBER, "…")
+            .take(200)
 
     private fun registersToJson(regs: Map<String, String>): String {
         val sb = StringBuilder("{")
@@ -122,23 +130,7 @@ internal class NativeCrashHandler(private val app: Application, private val core
         return sb.append("}").toString()
     }
 
-    private fun imagesToJson(images: String): String {
-        val sb = StringBuilder("[")
-        var first = true
-        for (line in images.lineSequence()) {
-            val parts = line.trim().split(" ")
-            if (parts.size < 2) continue
-            if (!first) sb.append(",")
-            first = false
-            sb.append("{\"name\":\"").append(parts[0])
-                .append("\",\"load_address\":\"").append(parts[1]).append("\"")
-            if (parts.size >= 3 && parts[2].isNotEmpty()) {
-                sb.append(",\"uuid\":\"").append(parts[2]).append("\"")
-            }
-            sb.append("}")
-        }
-        return sb.append("]").toString()
-    }
+    private fun imagesToJson(images: String): String = NativeImages.toJson(images)
 
     private external fun nativeInstall(
         crashPath: String,
@@ -156,6 +148,12 @@ internal class NativeCrashHandler(private val app: Application, private val core
 
         @JvmStatic
         private external fun nativeIsHandling(): Boolean
+
+        private val HEX = Regex("0x[0-9a-fA-F]+")
+        private val NUMBER = Regex("\\b\\d+\\b")
+
+        /** NDK reports drained this launch, read once by startup's flush. */
+        @Volatile var replayedThisLaunch = 0
 
         const val PENDING_CRASH = "scout_native_crash.pending."
         const val PENDING_IMAGES = "scout_native_images.pending."

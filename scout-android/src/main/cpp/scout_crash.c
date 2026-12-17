@@ -200,34 +200,42 @@ static uintptr_t scout_parse_hex(const char *p, const char *end) {
     return v;
 }
 
-static uintptr_t scout_find_abort_mapping(void) {
+// Calls fn with each line of /proc/self/maps (without its newline) until fn returns 1.
+typedef int (*scout_maps_line_fn)(const char *line, size_t len, void *ctx);
+
+static void scout_scan_maps(scout_maps_line_fn fn, void *ctx) {
     int mfd = open("/proc/self/maps", O_RDONLY);
-    if (mfd < 0) return 0;
-    static const char tag[] = "[anon:abort message]";
+    if (mfd < 0) return;
     char buf[4096];
     size_t have = 0;
-    uintptr_t found = 0;
-    for (;;) {
+    int stop = 0;
+    while (!stop) {
         ssize_t r = read(mfd, buf + have, sizeof(buf) - have);
         if (r <= 0) break;
         have += (size_t) r;
         size_t start = 0;
-        for (size_t i = 0; i < have; i++) {
+        for (size_t i = 0; i < have && !stop; i++) {
             if (buf[i] != '\n') continue;
-            size_t len = i - start;
-            if (len >= sizeof(tag) - 1 &&
-                memcmp(buf + i - (sizeof(tag) - 1), tag, sizeof(tag) - 1) == 0) {
-                found = scout_parse_hex(buf + start, buf + i);
-                break;
-            }
+            stop = fn(buf + start, i - start, ctx);
             start = i + 1;
         }
-        if (found) break;
         // Keep the unfinished last line; a line longer than the buffer is dropped.
         if (start == 0 && have == sizeof(buf)) have = 0;
         else { memmove(buf, buf + start, have - start); have -= start; }
     }
     close(mfd);
+}
+
+static int scout_abort_mapping_cb(const char *line, size_t len, void *ctx) {
+    static const char tag[] = "[anon:abort message]";
+    if (len < sizeof(tag) - 1 || memcmp(line + len - (sizeof(tag) - 1), tag, sizeof(tag) - 1) != 0) return 0;
+    *(uintptr_t *) ctx = scout_parse_hex(line, line + len);
+    return 1;
+}
+
+static uintptr_t scout_find_abort_mapping(void) {
+    uintptr_t found = 0;
+    scout_scan_maps(scout_abort_mapping_cb, &found);
     return found;
 }
 
@@ -255,6 +263,66 @@ static void scout_write_abort_message(int fd) {
     }
     out[j++] = '\n';
     ssize_t w = write(fd, out, j); (void) w;
+}
+
+// ---- the mappings holding pc and lr, so the lr check doesn't depend on the capped maps copy ----
+static void scout_context_pc_lr(void *uc_void, uintptr_t *pc, uintptr_t *lr) {
+    *pc = 0;
+    *lr = 0;
+    if (!uc_void) return;
+    ucontext_t *uc = (ucontext_t *) uc_void;
+#if defined(__aarch64__)
+    *pc = (uintptr_t) uc->uc_mcontext.pc;
+    *lr = (uintptr_t) uc->uc_mcontext.regs[30];
+#elif defined(__arm__)
+    *pc = (uintptr_t) uc->uc_mcontext.arm_pc;
+    *lr = (uintptr_t) uc->uc_mcontext.arm_lr;
+#elif defined(__x86_64__)
+    *pc = (uintptr_t) uc->uc_mcontext.gregs[REG_RIP]; // x86 has no link register
+#elif defined(__i386__)
+    *pc = (uintptr_t) uc->uc_mcontext.gregs[REG_EIP];
+#endif
+}
+
+struct scout_map_find { int fd; uintptr_t pc; uintptr_t lr; int pc_done; int lr_done; };
+
+static int scout_map_find_cb(const char *line, size_t len, void *ctx) {
+    struct scout_map_find *f = (struct scout_map_find *) ctx;
+    const char *dash = memchr(line, '-', len);
+    if (!dash) return 0;
+    const char *sp = memchr(dash, ' ', len - (size_t) (dash - line));
+    if (!sp) return 0;
+    uintptr_t lo = scout_parse_hex(line, dash);
+    uintptr_t hi = scout_parse_hex(dash + 1, sp);
+    const char *tags[2] = {"map_pc ", "map_lr "};
+    uintptr_t addrs[2] = {f->pc, f->lr};
+    int *done[2] = {&f->pc_done, &f->lr_done};
+    for (int k = 0; k < 2; k++) {
+        if (*done[k] || addrs[k] < lo || addrs[k] >= hi) continue;
+        *done[k] = 1;
+        ssize_t w = write(f->fd, tags[k], 7); (void) w;
+        w = write(f->fd, line, len); (void) w;
+        w = write(f->fd, "\n", 1); (void) w;
+    }
+    return f->pc_done && f->lr_done;
+}
+
+static void scout_write_pc_lr_maps(int fd, void *uc) {
+    struct scout_map_find f;
+    memset(&f, 0, sizeof(f));
+    f.fd = fd;
+    scout_context_pc_lr(uc, &f.pc, &f.lr);
+    // Untag the pointer-authentication bits of lr (user addresses are below 2^48); a Thumb
+    // return address has bit 0 set.
+#if defined(__aarch64__)
+    f.lr &= 0x0000ffffffffffffULL;
+#elif defined(__arm__)
+    f.lr &= ~(uintptr_t) 1;
+#endif
+    f.pc_done = f.pc == 0;
+    f.lr_done = f.lr == 0;
+    if (f.pc_done && f.lr_done) return;
+    scout_scan_maps(scout_map_find_cb, &f);
 }
 
 // ---- binary images (captured at install, and again after a crash report is written) ----
@@ -295,9 +363,21 @@ static int scout_image_cb(struct dl_phdr_info *info, size_t size, void *data) {
     char build_id[64];
     scout_build_id_of(info, build_id, sizeof(build_id));
     const char *name = (info->dlpi_name && info->dlpi_name[0]) ? info->dlpi_name : "app_process";
+    // The image's extent: from its lowest to the end of its highest PT_LOAD segment, so a frame
+    // can be bounded to it. dlpi_addr is the load bias; images link at vaddr 0, so for them it
+    // is the start too.
+    uintptr_t lo = UINTPTR_MAX, hi = 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD) continue;
+        if (ph->p_vaddr < lo) lo = ph->p_vaddr;
+        if (ph->p_vaddr + ph->p_memsz > hi) hi = ph->p_vaddr + ph->p_memsz;
+    }
+    unsigned long extent = hi > lo ? (unsigned long) (hi - lo) : 0;
     char line[1100];
-    int n = snprintf(line, sizeof(line), "%s 0x%lx %s\n", name,
-                     (unsigned long) info->dlpi_addr, build_id);
+    // "<name> <load address> <build id or -> <size>"; "-" keeps the fields apart without one.
+    int n = snprintf(line, sizeof(line), "%s 0x%lx %s 0x%lx\n", name,
+                     (unsigned long) info->dlpi_addr, build_id[0] ? build_id : "-", extent);
     if (n > 0) { ssize_t w = write(fd, line, (size_t) n); (void) w; }
     return 0;
 }
@@ -370,11 +450,13 @@ static void scout_handler(int sig, siginfo_t *info, void *uc) {
         char tc[48];
         int tn = snprintf(tc, sizeof(tc), "thread_count %d\n", scout_thread_count());
         if (tn > 0) { ssize_t w = write(fd, tc, (size_t) tn); (void) w; }
-        scout_write_thread(fd);
-        if (sig == SIGABRT) scout_write_abort_message(fd);
+        // The registers and the stack first: the extras after them read more memory and files.
         scout_write_registers(fd, uc);
         struct scout_bt_state st = {fd, 0};
         _Unwind_Backtrace(scout_unwind_cb, &st);
+        scout_write_thread(fd);
+        if (sig == SIGABRT) scout_write_abort_message(fd);
+        scout_write_pc_lr_maps(fd, uc);
         scout_write_maps(fd);
         close(fd);
         // Libraries loaded after install (an app's own .so usually is) are missing from the

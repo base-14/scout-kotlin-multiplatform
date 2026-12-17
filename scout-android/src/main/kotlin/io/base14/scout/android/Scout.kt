@@ -3,6 +3,7 @@ package io.base14.scout.android
 import android.app.Application
 import android.content.Context
 import io.base14.scout.android.instrumentation.CrashInstrumentation
+import io.base14.scout.android.instrumentation.NativeCrashHandler
 import io.base14.scout.android.instrumentation.ScreenTracker
 import io.base14.scout.android.internal.AndroidKeyValueStore
 import io.base14.scout.android.internal.CrossProcessOwner
@@ -68,25 +69,25 @@ object Scout {
             ScoutInstrumentation.installAll(application, created, effective, tracker)
             // Reports from an earlier enabled run wait for an enabled point when this launch starts disabled.
             created.runWhenEnabled {
-                // A JVM crash saved by the previous process. Replaying deletes it, so it is flushed
-                // at once: a launch that dies within the export interval would otherwise lose it.
-                val jvmCrashPending = runCatching { hasPendingJvmCrash(application) }.getOrDefault(false)
-                runCatching { created.replayPendingCrash() }
-                if (jvmCrashPending) runCatching { created.forceFlush() }
+                // Each replay below deletes (or marks read) what it reports, so the reports are
+                // flushed once at the end: a launch that dies within the export interval would
+                // otherwise lose them. The NDK reports were drained at install, just before.
+                var replayed = NativeCrashHandler.replayedThisLaunch.also { NativeCrashHandler.replayedThisLaunch = 0 }
+                replayed += runCatching { created.replayPendingCrashes() }.getOrDefault(0)
+                // After the crash replays: a hang the process crashed in is reported as the crash.
+                // Before exit info, which skips the OS's ANR record of a hang reported here.
+                replayed += ScoutInstrumentation.replayUnfinishedHangs()
                 // Resurrecting the previous process's screen view clears its saved screen, which
                 // an ANR exit record of that process is attributed to.
                 val previousScreen = runCatching { created.lastPersistedScreenName() }.getOrNull()
                 runCatching { created.resurrectRootSpan() }
-                runCatching { ScoutInstrumentation.installExitInfoFallback(application, created, effective, previousScreen) }
+                replayed += ScoutInstrumentation.installExitInfoFallback(application, created, effective, previousScreen)
                 runCatching { ScoutInstrumentation.reportUncleanExit(application, created, effective) }
+                // Off the main thread: the flush also prunes the offline buffer on disk.
+                if (replayed > 0) Thread({ runCatching { created.forceFlush() } }, "scout-replay-flush").start()
             }
         }
     }
-
-    /** Where scout-core saves a JVM crash for the next launch: its store key or its directory. */
-    private fun hasPendingJvmCrash(app: Application): Boolean =
-        app.getSharedPreferences("scout_rum", Context.MODE_PRIVATE).contains("scout.pending_crash") ||
-            java.io.File(app.cacheDir, "scout_pending_crash").listFiles { f -> f.name.endsWith(".json") }.orEmpty().isNotEmpty()
 
     /**
      * Runtime kill switch, e.g. to keep RUM off outside working hours. `false`

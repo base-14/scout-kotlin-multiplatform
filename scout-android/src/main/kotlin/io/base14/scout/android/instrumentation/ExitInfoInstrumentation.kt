@@ -16,14 +16,15 @@ internal class ExitInfoInstrumentation(
     /** The screen the previous process was last on, read before this launch's own replaced it. */
     private val previousScreen: String? = null,
 ) {
-    fun install() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+    /** Reads the exit records since the last launch; how many reports it sent. */
+    fun install(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return 0
+        var sent = 0
         runCatching {
             val am = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
             val prefs = app.getSharedPreferences("scout_rum", Context.MODE_PRIVATE)
             val last = prefs.getLong(KEY_LAST, 0L)
             var newest = last
-            var reported = false
             for (info in am.getHistoricalProcessExitReasons(app.packageName, 0, 20)) {
                 if (info.timestamp <= last) continue
                 if (info.timestamp > newest) newest = info.timestamp
@@ -33,7 +34,7 @@ internal class ExitInfoInstrumentation(
                     ApplicationExitInfo.REASON_CRASH_NATIVE ->
                         if (!core.crashAlreadyReported(info.timestamp, CRASH_DEDUP_WINDOW_MS)) {
                             emitCrash(info, ScoutSpans.NATIVE_CRASH, "native_signal")
-                            reported = true
+                            sent++
                         }
                     ApplicationExitInfo.REASON_CRASH ->
                         if (!core.crashAlreadyReported(info.timestamp, CRASH_DEDUP_WINDOW_MS)) {
@@ -41,7 +42,7 @@ internal class ExitInfoInstrumentation(
                             // names it, so the crash view explains why the stack is missing.
                             emitCrash(info, ScoutSpans.NATIVE_CRASH, "jvm_crash")
                             core.markCrashReported(info.timestamp)
-                            reported = true
+                            sent++
                         }
                     // The watchdog reported this hang: in-process, or saved and replayed this launch.
                     ApplicationExitInfo.REASON_ANR ->
@@ -49,16 +50,15 @@ internal class ExitInfoInstrumentation(
                             !core.anrExitAlreadyReported(info.timestamp, info.pid)
                         ) {
                             emitAnr(info)
-                            reported = true
+                            sent++
                         }
                 }
             }
             prefs.edit().putLong(KEY_LAST, newest).apply()
-            // Marked read: until exported, these reports live only in memory.
-            if (reported) core.forceFlush()
             // Every earlier process's exit records are read now; a reused pid must not find its hangs.
             core.pruneInProcessHangs(android.os.Process.myPid())
         }
+        return sent
     }
 
     private fun emitCrash(
@@ -86,7 +86,8 @@ internal class ExitInfoInstrumentation(
         val screen = previousScreen ?: core.lastPersistedScreenName() ?: ""
         val attrs =
             mutableMapOf<String, Any>(
-                // No anr.duration: the record doesn't say how long the app hung (this used to send 0).
+                // The record doesn't say how long the app hung: 0, as before.
+                ScoutAttributes.ANR_DURATION to "0.0",
                 ScoutAttributes.ANR_THRESHOLD to "5.0",
                 // The OS's description names the activity and window by per-event ids, so as the
                 // title it made every record its own crash group. It stays in crash.reason.
