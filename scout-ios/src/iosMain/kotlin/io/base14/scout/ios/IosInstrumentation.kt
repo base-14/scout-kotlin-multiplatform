@@ -18,6 +18,8 @@ import platform.UIKit.UIApplicationState
 import platform.UIKit.UIApplicationWillEnterForegroundNotification
 import platform.UIKit.UIApplicationWillResignActiveNotification
 import platform.UIKit.UIApplicationWillTerminateNotification
+import platform.darwin.dispatch_async
+import platform.darwin.dispatch_get_main_queue
 
 internal class IosInstrumentation(
     private val core: ScoutCore,
@@ -110,9 +112,9 @@ internal class IosInstrumentation(
      * the SDK ran counts) until the app first becomes active. A launch that can't be timed that
      * way still gets its `app_startup`, as before, but no type or duration, so it stays out of the
      * cold start figures: iOS prewarmed the process, or the app first became active more than
-     * [MAX_COLD_START_MS] after it started (it launched into the background, or the SDK started
-     * that late). An SDK started while the app is already active times it up to then. Scene-based apps report `.background` until their scene connects, so the
-     * application state at SDK start can't tell a background launch.
+     * [MAX_COLD_START_MS] after it started (it launched into the background), or the SDK started
+     * when the app was already active. Scene-based apps report `.background` until their scene
+     * connects, so the application state at SDK start can't tell a background launch.
      */
     private fun emitStartup() {
         val sdkStartedNanos = epochNanos()
@@ -121,19 +123,29 @@ internal class IosInstrumentation(
             return
         }
         val start = processStartEpochNanos() ?: processStartNanos
-        // Started after the app became active: it won't become active again for this launch.
-        if (NSThread.isMainThread && UIApplication.sharedApplication.applicationState == UIApplicationState.UIApplicationStateActive) {
-            emitColdStartup(start, sdkStartedNanos)
-            return
-        }
+        // Listening from now, so the first did-become-active isn't missed whatever thread this is.
         val center = NSNotificationCenter.defaultCenter
         var observer: platform.darwin.NSObjectProtocol? = null
         observer =
             center.addObserverForName(UIApplicationDidBecomeActiveNotification, null, NSOperationQueue.mainQueue) { _ ->
-                observer?.let { center.removeObserver(it) }
+                val o = observer ?: return@addObserverForName
+                center.removeObserver(o)
                 observer = null
                 emitColdStartup(start, sdkStartedNanos)
             }
+        // The application state is read on the main queue's next turn: off the main thread it
+        // can't be read, and a SwiftUI app starts the SDK in App.init, before UIApplication
+        // exists (the state then reads as active). Active by then, with no did-become-active
+        // seen: the SDK started after the app became active (a consent-gated init, say). That
+        // launch wasn't the SDK's to time; timing it would put the wait into the cold start figures.
+        dispatch_async(dispatch_get_main_queue()) {
+            val o = observer ?: return@dispatch_async
+            if (UIApplication.sharedApplication.applicationState == UIApplicationState.UIApplicationStateActive) {
+                center.removeObserver(o)
+                observer = null
+                emitUntimedStartup(sdkStartedNanos)
+            }
+        }
     }
 
     /** Cold start from [start] until now, or the untimed span when that's too long to be one. */

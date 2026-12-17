@@ -103,7 +103,7 @@ final class AppHangWatchdog {
                         binaryImagesJson: backtrace.binaryImagesJson
                     )
                 } else {
-                    ScoutEngine.shared.hangContinues(elapsedMs: Int64(elapsedMs))
+                    ScoutEngine.shared.hangContinues(elapsedMs: Int64(Double(nowNs &- hangStartNs) / 1_000_000.0))
                 }
             } else if inHang {
                 inHang = false

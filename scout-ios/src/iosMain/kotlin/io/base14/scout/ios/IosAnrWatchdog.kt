@@ -110,7 +110,7 @@ internal class IosAnrWatchdog(
                     hangStartMs = maxOf(heartbeat, stalledAtMs)
                     listener.started(now - hangStartMs, IosThreadBacktrace.capture(mainThreadPort))
                 } else {
-                    listener.continues(elapsedMs)
+                    listener.continues(now - hangStartMs)
                 }
             } else if (inHang.compareAndSet(1, 0)) {
                 // The heartbeats queued during the hang ran as soon as it ended.
