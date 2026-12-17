@@ -322,6 +322,12 @@ static void scout_write_pc_lr_maps(int fd, void *uc) {
 #elif defined(__arm__)
     f.lr &= ~(uintptr_t) 1;
 #endif
+    // The stripped lr, for the parser: the mask alone leaves PAC bits 39-47 on a 39-bit-VA kernel.
+    if (f.lr != 0) {
+        char line[48];
+        int n = snprintf(line, sizeof(line), "lr_stripped 0x%lx\n", (unsigned long) f.lr);
+        if (n > 0) { ssize_t w = write(fd, line, (size_t) n); (void) w; }
+    }
     f.pc_done = f.pc == 0;
     f.lr_done = f.lr == 0;
     if (f.pc_done && f.lr_done) return;

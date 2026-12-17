@@ -41,6 +41,8 @@ internal class NativeCrashReport(
             // The handler's own lines for the mappings holding pc and lr (the maps copy is capped).
             var pcMapLine: String? = null
             var lrMapLine: String? = null
+            // lr as the handler stripped it (xpaclri): exact where the parser's mask isn't.
+            var lrStripped: Long? = null
             val memoryMap = StringBuilder()
             var inMaps = false
 
@@ -73,6 +75,7 @@ internal class NativeCrashReport(
                         }
                     line.startsWith("map_pc ") -> pcMapLine = line.removePrefix("map_pc ")
                     line.startsWith("map_lr ") -> lrMapLine = line.removePrefix("map_lr ")
+                    line.startsWith("lr_stripped ") -> lrStripped = parseHex(line.removePrefix("lr_stripped "))
                     line.startsWith("#") -> parseHex(line.substringAfter(" pc ", ""))?.let { pcs.add(it) }
                 }
             }
@@ -83,7 +86,7 @@ internal class NativeCrashReport(
             // crashing_pc read it; x86 names it rip / eip.
             if (crashPc != null && "pc" !in registers) registers["pc"] = "0x" + crashPc.toULong().toString(16)
             // x86 has no link register.
-            val lr = registers["lr"]?.let(::parseHex)?.let { untagReturnAddress(it, registers) }
+            val lr = lrStripped ?: registers["lr"]?.let(::parseHex)?.let { untagReturnAddress(it, registers) }
             // The unwind starts inside Scout's handler: its frames, the signal chain's and the
             // kernel's sigreturn trampoline (__restore_rt on x86) come before the frame that
             // crashed, whose pc is the one the signal context saved, so the stack starts there.
