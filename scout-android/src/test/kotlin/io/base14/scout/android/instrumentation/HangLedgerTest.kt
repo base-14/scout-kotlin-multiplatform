@@ -120,7 +120,8 @@ class HangLedgerTest {
         assertTrue(sent.recovered)
         assertEquals(8_000, sent.durationMs)
         assertTrue(nextSink.deaths.isEmpty(), "it ended: it didn't kill the process")
-        assertFalse(next.replayedHangCovers(100, 30_000), "nor an ANR exit")
+        assertTrue(next.replayedHangCovers(100, 18_000 + 10_000), "an ANR kill right after it is the same hang")
+        assertFalse(next.replayedHangCovers(100, 18_000 + 10_001), "a kill later is another hang")
     }
 
     @Test

@@ -312,10 +312,13 @@ static void scout_write_pc_lr_maps(int fd, void *uc) {
     memset(&f, 0, sizeof(f));
     f.fd = fd;
     scout_context_pc_lr(uc, &f.pc, &f.lr);
-    // Untag the pointer-authentication bits of lr (user addresses are below 2^48); a Thumb
-    // return address has bit 0 set.
+    // Untag the pointer-authentication bits of lr: xpaclri (a hint, a no-op without PAC) strips
+    // them from x30, the mask is the fallback (user addresses are below 2^48). A Thumb return
+    // address has bit 0 set.
 #if defined(__aarch64__)
-    f.lr &= 0x0000ffffffffffffULL;
+    register uintptr_t x30 __asm__("x30") = f.lr;
+    __asm__ volatile("hint #7" : "+r"(x30));
+    f.lr = x30 & 0x0000ffffffffffffULL;
 #elif defined(__arm__)
     f.lr &= ~(uintptr_t) 1;
 #endif
@@ -363,9 +366,8 @@ static int scout_image_cb(struct dl_phdr_info *info, size_t size, void *data) {
     char build_id[64];
     scout_build_id_of(info, build_id, sizeof(build_id));
     const char *name = (info->dlpi_name && info->dlpi_name[0]) ? info->dlpi_name : "app_process";
-    // The image's extent: from its lowest to the end of its highest PT_LOAD segment, so a frame
-    // can be bounded to it. dlpi_addr is the load bias; images link at vaddr 0, so for them it
-    // is the start too.
+    // The end of its highest PT_LOAD segment, from the load bias (dlpi_addr, the load_address
+    // written): load_address + image_size bounds every address in the image.
     uintptr_t lo = UINTPTR_MAX, hi = 0;
     for (int i = 0; i < info->dlpi_phnum; i++) {
         const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
@@ -373,7 +375,7 @@ static int scout_image_cb(struct dl_phdr_info *info, size_t size, void *data) {
         if (ph->p_vaddr < lo) lo = ph->p_vaddr;
         if (ph->p_vaddr + ph->p_memsz > hi) hi = ph->p_vaddr + ph->p_memsz;
     }
-    unsigned long extent = hi > lo ? (unsigned long) (hi - lo) : 0;
+    unsigned long extent = hi > lo ? (unsigned long) hi : 0;
     char line[1100];
     // "<name> <load address> <build id or -> <size>"; "-" keeps the fields apart without one.
     int n = snprintf(line, sizeof(line), "%s 0x%lx %s 0x%lx\n", name,

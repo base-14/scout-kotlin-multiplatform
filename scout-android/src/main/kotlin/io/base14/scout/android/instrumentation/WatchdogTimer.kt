@@ -7,7 +7,7 @@ package io.base14.scout.android.instrumentation
  * which stops this thread too, doesn't count as a hang. Such a pause shows as an oversleep: the
  * main thread then gets one poll to answer, and the pause is taken out of the hang's length.
  * Once per ping: under steady starvation every poll oversleeps, so after that one grace the
- * full silence is judged.
+ * whole silence since the ping, less that pause, is judged.
  */
 internal class WatchdogTimer(
     private val pollMs: Long,
@@ -37,8 +37,8 @@ internal class WatchdogTimer(
             return
         }
         blockedMs += pollMs
-        // After the grace, the full silence since the ping.
-        if (graceGiven) blockedMs = maxOf(blockedMs, now - pingAt)
+        // After the grace, the whole silence since the ping, less the pause already taken out.
+        if (graceGiven) blockedMs = maxOf(blockedMs, now - pingAt - frozenMs)
     }
 
     /** A poll's sleep overran by [oversleptMs]; [answered] if the ping was answered meanwhile. */

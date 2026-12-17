@@ -139,7 +139,7 @@ class NativeCrashReportTest {
     }
 
     @Test
-    fun lrOutsidePcsMappingIsTrustedEvenWhenItsOwnMappingIsUnknown() {
+    fun lrInNoMappingIsNotTrusted() {
         val r =
             NativeCrashReport.parse(
                 """
@@ -149,7 +149,7 @@ class NativeCrashReportTest {
                 map_pc 762b350000-762b352000 r-xp 006fb000 fd:05 123 /data/app/confetti/base.apk
                 """.trimIndent(),
             )
-        assertEquals(listOf("#00 pc 0x762b3516ac", "#01 pc 0x7630811854"), r.frames)
+        assertEquals(listOf("#00 pc 0x762b3516ac"), r.frames, "the handler found no mapping holding lr")
     }
 
     @Test
