@@ -139,7 +139,8 @@ iOS reports each crash KSCrash catches as a `native_crash`. For compatibility wi
 0.1.15 it also sends an `app_crash` for the same crash, marked `crash.legacy_sibling = "true"`, so
 existing filters and dashboards keyed on `app_crash` keep working; the RUM crash view counts the
 `native_crash` only. To stop sending the sibling, pass `emitAppCrashSibling: false` to
-`Scout.start` (Swift), or set `emitIosAppCrashSibling = false` in `ScoutConfig` (KMP). Android
+`Scout.start` (Swift), or call `ScoutEngine.setEmitIosAppCrashSibling(false)` before initializing
+(KMP iOS code). Android
 sends `native_crash` only.
 
 ## Filtering data before it's sent

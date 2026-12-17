@@ -45,18 +45,20 @@ object ScoutEngine {
         pendingBeforeSend = beforeSend
     }
 
-    @Volatile private var pendingEmitIosAppCrashSibling: Boolean? = null
+    @Volatile private var emitAppCrashSibling: Boolean = true
 
     /**
-     * `ScoutConfig.emitIosAppCrashSibling` for the next [configure], set like [setBeforeSend] so
-     * the `configure` argument list stays as it was. No effect once initialized.
+     * Whether each KSCrash crash is also sent as an `app_crash` (marked `crash.legacy_sibling` =
+     * "true") next to its `native_crash`, as releases before 0.1.15 did, so filters and dashboards
+     * keyed on `app_crash` keep working; the RUM crash view counts the native_crash only. On by
+     * default. Kept off ScoutConfig so that class's signature stays as released. Call before
+     * [configure] to cover reports from the previous run.
      */
     fun setEmitIosAppCrashSibling(value: Boolean) {
-        if (core != null) return
-        pendingEmitIosAppCrashSibling = value
+        emitAppCrashSibling = value
     }
 
-    internal fun emitsAppCrashSibling(): Boolean = core?.config?.emitIosAppCrashSibling ?: true
+    internal fun emitsAppCrashSibling(): Boolean = emitAppCrashSibling
 
     // The collector endpoint, exposed so HTTP instrumentation can skip the SDK's own
     // telemetry uploads (otherwise every export is captured as a new http.request → loop).
@@ -168,7 +170,7 @@ object ScoutEngine {
         if (core != null) return
         val effective = pendingEnabled.applyTo(config).let { c ->
             pendingBeforeSend?.let { c.copy(beforeSend = it) } ?: c
-        }.let { c -> pendingEmitIosAppCrashSibling?.let { c.copy(emitIosAppCrashSibling = it) } ?: c }
+        }
         if (effective.enableCrashTracking) IosCrashReporter.install()
         collectorEndpoint = effective.endpoint
         val created = ScoutCore(
