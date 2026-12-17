@@ -61,6 +61,18 @@ class HangDetectorTest {
     }
 
     @Test
+    fun timeFrozenIsNotCountedAsSilence() {
+        // Main busy for 2 s, then the process frozen for 30 s (debugger, foreground stall), then
+        // main needs 2 s more and answers within two polls of waking: no hang.
+        assertNull(detector.check(0, 1_000, 0))
+        assertNull(detector.check(1_000, 2_000, 0))
+        assertNull(detector.check(2_000, 32_000, 0))
+        assertNull(detector.check(32_000, 33_000, 0))
+        assertNull(detector.check(33_000, 34_000, 33_900))
+        assertNull(detector.check(34_000, 35_000, 34_100))
+    }
+
+    @Test
     fun aStallGetsAGraceAgainOnceTheMainThreadAnswered() {
         assertNull(detector.check(0, 30_000, 0))
         assertNull(detector.check(30_000, 31_000, 30_100))

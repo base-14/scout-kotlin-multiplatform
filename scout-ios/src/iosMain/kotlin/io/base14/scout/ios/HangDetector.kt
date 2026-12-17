@@ -48,9 +48,11 @@ internal class HangDetector(
             graceHeartbeatMs = heartbeatMs
         }
         // Still waiting for the main thread's first answer since the stall. If it doesn't answer
-        // within the grace period, the whole time since its last answer is judged.
+        // within the grace period, its silence since the stall is judged: the time the process
+        // was frozen is no hang. Only the first overrun per heartbeat sets the stall, so steady
+        // starvation still adds up.
         if (nowMs < graceUntilMs && heartbeatMs < stalledAtMs) return null
-        val elapsedMs = nowMs - heartbeatMs
+        val elapsedMs = nowMs - maxOf(heartbeatMs, stalledAtMs)
         if (elapsedMs >= thresholdMs) {
             if (!inHang) {
                 inHang = true

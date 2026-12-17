@@ -95,9 +95,11 @@ final class AppHangWatchdog {
                 graceHeartbeatNs = heartbeatNs
             }
             // Still waiting for the main thread's first answer since the stall. If it doesn't
-            // answer within the grace period, the raw time since its last answer is judged.
+            // answer within the grace period, its silence since the stall is judged: the time
+            // the process was frozen is no hang. Only the first overrun per heartbeat sets the
+            // stall, so steady starvation still adds up.
             if nowNs < graceUntilNs && heartbeatNs < stalledAtNs { continue }
-            let elapsedMs = Double(nowNs &- heartbeatNs) / 1_000_000.0
+            let elapsedMs = Double(nowNs &- max(heartbeatNs, stalledAtNs)) / 1_000_000.0
             if elapsedMs >= thresholdMs {
                 if !inHang {
                     inHang = true
