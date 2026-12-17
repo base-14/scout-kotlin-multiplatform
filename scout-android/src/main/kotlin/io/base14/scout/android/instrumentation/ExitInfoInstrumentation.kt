@@ -43,9 +43,11 @@ internal class ExitInfoInstrumentation(
                             core.markCrashReported(info.timestamp)
                             reported = true
                         }
-                    // The watchdog reported this hang in-process before the OS killed the app.
+                    // The watchdog reported this hang: in-process, or saved and replayed this launch.
                     ApplicationExitInfo.REASON_ANR ->
-                        if (!core.anrExitAlreadyReported(info.timestamp, info.pid)) {
+                        if (!AnrInstrumentation.replayedHangCovers(info.pid, info.timestamp) &&
+                            !core.anrExitAlreadyReported(info.timestamp, info.pid)
+                        ) {
                             emitAnr(info)
                             reported = true
                         }
