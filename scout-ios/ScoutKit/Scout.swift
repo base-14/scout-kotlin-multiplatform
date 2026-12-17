@@ -46,10 +46,13 @@ public enum Scout {
         debugLogging: Bool = false,
         userSampling: Bool? = nil,
         enabled: Bool = true,
+        emitAppCrashSibling: Bool = true,
         beforeSend: (@Sendable (_ name: String, _ attributes: inout [String: Any]) -> Bool)? = nil
     ) {
         // Only when given, so a filter a host set with ScoutEngine.setBeforeSend is kept.
         if let filter = engineBeforeSend(beforeSend) { ScoutEngine.shared.setBeforeSend(beforeSend: filter) }
+        // The legacy app_crash sibling of each crash (crash.legacy_sibling = "true"); on by default.
+        ScoutEngine.shared.setEmitIosAppCrashSibling(value: emitAppCrashSibling)
         ScoutEngine.shared.configure(
             serviceName: serviceName,
             endpoint: endpoint,
@@ -195,10 +198,13 @@ public enum Scout {
         debugLogging: Bool = false,
         userSampling: Bool? = nil,
         enabled: Bool = true,
+        emitAppCrashSibling: Bool = true,
         beforeSend: (@Sendable (_ name: String, _ attributes: inout [String: Any]) -> Bool)? = nil
     ) {
         // Only when given, so a filter a host set with ScoutEngine.setBeforeSend is kept.
         if let filter = engineBeforeSend(beforeSend) { ScoutEngine.shared.setBeforeSend(beforeSend: filter) }
+        // The legacy app_crash sibling of each crash (crash.legacy_sibling = "true"); on by default.
+        ScoutEngine.shared.setEmitIosAppCrashSibling(value: emitAppCrashSibling)
         ScoutEngine.shared.configure(
             serviceName: serviceName,
             endpoint: endpoint,

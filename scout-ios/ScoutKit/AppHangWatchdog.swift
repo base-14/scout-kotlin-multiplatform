@@ -4,10 +4,7 @@ import Scout
 /// Main-thread hang / ANR watchdog. A background queue posts a heartbeat onto the main queue
 /// every `pollInterval`; if the main thread doesn't service it within `threshold`, the hang is
 /// reported once (SIGKILL may arrive before recovery, so we fire at threshold-cross, not on
-/// recovery). Adapted from the scout-flutter iOS `AppHangWatchdog`.
-///
-/// Follow-up: capture the hung main-thread stack via a mach `thread_get_state` frame-pointer
-/// unwind (scout-flutter's `ThreadBacktrace`); for now the ANR carries the duration only.
+/// recovery), with the hung main thread's stack. Adapted from the scout-flutter iOS `AppHangWatchdog`.
 final class AppHangWatchdog {
     static let shared = AppHangWatchdog()
 
@@ -44,8 +41,12 @@ final class AppHangWatchdog {
             if elapsedMs >= thresholdMs {
                 if !inHang {
                     inHang = true
-                    let stack = ScoutThreadBacktrace.capture(mainThreadPort).joined(separator: "\n")
-                    ScoutEngine.shared.reportAnr(durationMs: Int64(elapsedMs), mainThreadStack: stack)
+                    let backtrace = ScoutThreadBacktrace.capture(mainThreadPort)
+                    ScoutEngine.shared.reportAnr(
+                        durationMs: Int64(elapsedMs),
+                        mainThreadStack: backtrace.frames.joined(separator: "\n"),
+                        binaryImagesJson: backtrace.binaryImagesJson
+                    )
                 }
             } else {
                 inHang = false

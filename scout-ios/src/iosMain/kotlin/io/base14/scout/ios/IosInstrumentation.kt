@@ -9,8 +9,13 @@ import io.base14.scout.core.semantics.ScoutAttributes
 import io.base14.scout.core.semantics.ScoutSpans
 import platform.Foundation.NSNotificationCenter
 import platform.Foundation.NSOperationQueue
+import platform.Foundation.NSThread
+import platform.UIKit.UIApplication
 import platform.UIKit.UIApplicationDidBecomeActiveNotification
 import platform.UIKit.UIApplicationDidEnterBackgroundNotification
+import platform.UIKit.UIApplicationState
+import platform.UIKit.UIApplicationWillResignActiveNotification
+import platform.UIKit.UIApplicationWillTerminateNotification
 
 internal class IosInstrumentation(
     private val core: ScoutCore,
@@ -24,8 +29,8 @@ internal class IosInstrumentation(
             emitStartup()
         }
         if (core.config.enableAnrTracking) {
-            anrWatchdog = IosAnrWatchdog(core.config.anrThresholdMs) { durationMs, stack ->
-                ScoutEngine.reportAnr(durationMs, stack)
+            anrWatchdog = IosAnrWatchdog(core.config.anrThresholdMs) { durationMs, backtrace ->
+                ScoutEngine.reportAnr(durationMs, backtrace.frames.joinToString("\n"), backtrace.binaryImagesJson)
             }.also { it.start() }
         }
         if (core.config.enableTapTracking) {
@@ -48,6 +53,7 @@ internal class IosInstrumentation(
             cpuEnabled = core.config.enableCpuMetrics,
             intervalSeconds = core.config.effectiveVitalsCollectionIntervalSeconds,
         )
+        if (core.config.enableCrashTracking) observeForeground()
         if (core.config.enableLifecycleTracking) {
             val center = NSNotificationCenter.defaultCenter
             val queue = NSOperationQueue.mainQueue
@@ -60,6 +66,24 @@ internal class IosInstrumentation(
                 emitLifecycle("background")
                 core.forceFlush()
             }
+        }
+    }
+
+    /**
+     * Keeps the foreground marker behind `app_unclean_exit`: set while the app is active, cleared
+     * when it resigns active (app switcher, so a swipe-kill there is not reported), goes to the
+     * background or terminates cleanly. A launch straight into the background never sets it.
+     */
+    private fun observeForeground() {
+        val center = NSNotificationCenter.defaultCenter
+        val queue = NSOperationQueue.mainQueue
+        center.addObserverForName(UIApplicationDidBecomeActiveNotification, null, queue) { _ -> core.markForeground() }
+        center.addObserverForName(UIApplicationWillResignActiveNotification, null, queue) { _ -> core.markBackground() }
+        center.addObserverForName(UIApplicationDidEnterBackgroundNotification, null, queue) { _ -> core.markBackground() }
+        center.addObserverForName(UIApplicationWillTerminateNotification, null, queue) { _ -> core.markBackground() }
+        // Started after launch, when the app is already active.
+        if (NSThread.isMainThread && UIApplication.sharedApplication.applicationState == UIApplicationState.UIApplicationStateActive) {
+            core.markForeground()
         }
     }
 

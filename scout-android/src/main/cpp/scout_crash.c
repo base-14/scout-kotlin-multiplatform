@@ -17,6 +17,14 @@
 #include <ucontext.h>
 #include <sys/syscall.h>
 #include <dirent.h>
+#include <time.h>
+
+#ifndef SIGEV_THREAD_ID
+#define SIGEV_THREAD_ID 4
+#endif
+#ifndef sigev_notify_thread_id
+#define sigev_notify_thread_id _sigev_un._tid
+#endif
 
 #define SCOUT_NUM_SIGNALS 6
 #define SCOUT_MAX_FRAMES 64
@@ -27,7 +35,18 @@ static char g_images_tmp_path[1040];
 static struct sigaction g_old[SCOUT_NUM_SIGNALS];
 static const int g_signals[SCOUT_NUM_SIGNALS] = {SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGTRAP};
 static volatile sig_atomic_t g_handling = 0;
+// CLOCK_MONOTONIC seconds when the handler started, for nativeIsHandling.
+static volatile long g_handling_since = 0;
+// A chained handler that recovers (the process lives on) must not leave the ANR watchdog silenced.
+#define SCOUT_HANDLING_MAX_SECONDS 10
+
+static long scout_monotonic_seconds(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (long) ts.tv_sec;
+}
 static volatile sig_atomic_t g_crash_sig = 0;
+static struct sigaction g_old_alarm;
 
 static const char *scout_signal_name(int sig) {
     switch (sig) {
@@ -207,6 +226,7 @@ static void scout_capture_images(void) {
 // chained handlers (debuggerd, other SDKs) as if this handler had finished.
 static void scout_capture_timeout(int unused) {
     (void) unused;
+    sigaction(SIGALRM, &g_old_alarm, NULL);
     for (int i = 0; i < SCOUT_NUM_SIGNALS; i++) sigaction(g_signals[i], &g_old[i], NULL);
     sigset_t set;
     sigemptyset(&set);
@@ -216,8 +236,39 @@ static void scout_capture_timeout(int unused) {
     _exit(128 + g_crash_sig);
 }
 
+// Arms a one-shot SIGALRM aimed at the calling (crashing) thread, so the timeout re-raises the
+// crash on the thread that crashed, where alarm() would let the kernel pick any thread. It can't
+// be created at install time: a SIGEV_THREAD_ID timer is bound to its thread when created. Raw
+// syscalls, so no libc lock is taken (Bionic's timer_create is this one syscall for
+// SIGEV_THREAD_ID anyway); each is async-signal-safe.
+static int scout_arm_timeout(int *timer_id, int seconds) {
+    // The crashing thread may block SIGALRM (many apps' threads do); the timeout must reach it.
+    sigset_t alarm_set;
+    sigemptyset(&alarm_set);
+    sigaddset(&alarm_set, SIGALRM);
+    sigprocmask(SIG_UNBLOCK, &alarm_set, NULL);
+    struct sigevent sev;
+    memset(&sev, 0, sizeof(sev));
+    sev.sigev_notify = SIGEV_THREAD_ID;
+    sev.sigev_signo = SIGALRM;
+    sev.sigev_notify_thread_id = (pid_t) syscall(SYS_gettid);
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, timer_id) != 0) return 0;
+    struct itimerspec its;
+    memset(&its, 0, sizeof(its));
+    its.it_value.tv_sec = seconds;
+    if (syscall(SYS_timer_settime, *timer_id, 0, &its, NULL) != 0) {
+        syscall(SYS_timer_delete, *timer_id);
+        return 0;
+    }
+    return 1;
+}
+
 static void scout_handler(int sig, siginfo_t *info, void *uc) {
-    if (g_handling) _exit(1);
+    long now = scout_monotonic_seconds(); // clock_gettime is async-signal-safe
+    // A fault inside the handler: give up. An earlier crash whose chained handler recovered (the
+    // process lived on) long ago: this is a fresh crash, handled as one.
+    if (g_handling && now - g_handling_since < SCOUT_HANDLING_MAX_SECONDS) _exit(1);
+    g_handling_since = now;
     g_handling = 1;
 
     int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -240,16 +291,19 @@ static void scout_handler(int sig, siginfo_t *info, void *uc) {
         // takes the loader lock, as the unwind above already does on arm64. The list is renamed
         // into place, so a failure here keeps the install-time list; a fault here would skip the
         // chained handlers, as a fault in the unwind would; a lock held elsewhere is cut short
-        // by the alarm.
+        // by the timer (alarm() only if the timer can't be made).
         g_crash_sig = sig;
         struct sigaction on_alarm;
         memset(&on_alarm, 0, sizeof(on_alarm));
         on_alarm.sa_handler = scout_capture_timeout;
         sigemptyset(&on_alarm.sa_mask);
-        sigaction(SIGALRM, &on_alarm, NULL);
-        alarm(2);
+        sigaction(SIGALRM, &on_alarm, &g_old_alarm);
+        int timer_id = 0;
+        int armed = scout_arm_timeout(&timer_id, 2);
+        if (!armed) alarm(2);
         scout_capture_images();
-        alarm(0);
+        if (armed) syscall(SYS_timer_delete, timer_id); else alarm(0);
+        sigaction(SIGALRM, &g_old_alarm, NULL);
     }
 
     for (int i = 0; i < SCOUT_NUM_SIGNALS; i++) sigaction(g_signals[i], &g_old[i], NULL);
@@ -275,6 +329,15 @@ Java_io_base14_scout_android_instrumentation_NativeCrashHandler_nativeInstall(JN
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     for (int i = 0; i < SCOUT_NUM_SIGNALS; i++) sigaction(g_signals[i], &sa, &g_old[i]);
+}
+
+// Read by the ANR watchdog: while the handler runs, a stopped main thread is a crash, not a hang.
+JNIEXPORT jboolean JNICALL
+Java_io_base14_scout_android_instrumentation_NativeCrashHandler_nativeIsHandling(JNIEnv *env, jclass clazz) {
+    (void) env;
+    (void) clazz;
+    if (!g_handling) return JNI_FALSE;
+    return scout_monotonic_seconds() - g_handling_since < SCOUT_HANDLING_MAX_SECONDS ? JNI_TRUE : JNI_FALSE;
 }
 
 // ---- ndk.build_id: build-id of the SDK's own native library ----

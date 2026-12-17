@@ -53,7 +53,7 @@ internal object IosMetricKitSubscriber {
             (withSignal + withoutSignal).forEach { (crash, payload) -> reportCrash(crash, payload) }
             for (payload in reported) {
                 payload.hangDiagnostics?.forEach { h ->
-                    (h as? MXHangDiagnostic)?.let { reportHang(it) }
+                    (h as? MXHangDiagnostic)?.let { reportHang(it, payload) }
                 }
             }
         }
@@ -72,6 +72,7 @@ internal object IosMetricKitSubscriber {
             // external kill is never caught in-process, so it is never a copy.
             if (ScoutEngine.absorbMetricKitCopy(begin, end, buildVersion, signal, termination)) return
             val reason = MetricKitCrashes.reason(termination, exceptionType, signal)
+            // As earlier releases named it, so existing grouping and filters keep working.
             val attrs = mutableMapOf("crash.type" to "metrickit_crash")
             attrs["crash.reason"] = reason
             attrs["error.message"] = reason
@@ -86,6 +87,8 @@ internal object IosMetricKitSubscriber {
             }
             exceptionType?.let {
                 attrs["crash.exception_type"] = it.toString()
+                // The key earlier releases sent the exception type under.
+                attrs["crash.mach_exception_code"] = it.toString()
                 MetricKitCrashes.exceptionName(it)?.let { name -> attrs["crash.mach_exception"] = name }
             }
             crash.exceptionCode?.let { attrs["crash.exception_code"] = it.stringValue }
@@ -97,14 +100,20 @@ internal object IosMetricKitSubscriber {
             dataToString(crash.callStackTree.JSONRepresentation())?.let {
                 attrs["crash.callstack_tree_json"] = it
             }
-            ScoutEngine.reportNativeCrash(attrs)
+            // Charged to the session running at the crash, not the later one that delivers it.
+            ScoutEngine.reportNativeCrash(attrs, ScoutEngine.metricKitSessionAttrs(begin, end), begin * 1_000_000L)
         }
 
-        private fun reportHang(hang: MXHangDiagnostic) {
+        private fun reportHang(
+            hang: MXHangDiagnostic,
+            payload: MXDiagnosticPayload,
+        ) {
             val durationMs =
                 (hang.hangDuration.measurementByConvertingToUnit(NSUnitDuration.seconds).doubleValue * 1000).toLong()
             val stack = dataToString(hang.callStackTree.JSONRepresentation()) ?: ""
-            ScoutEngine.reportAnr(durationMs, stack)
+            val begin = (payload.timeStampBegin.timeIntervalSince1970 * 1000).toLong()
+            val end = (payload.timeStampEnd.timeIntervalSince1970 * 1000).toLong()
+            ScoutEngine.reportMetricKitHang(durationMs, stack, begin, end)
         }
 
         private fun dataToString(data: NSData): String? =

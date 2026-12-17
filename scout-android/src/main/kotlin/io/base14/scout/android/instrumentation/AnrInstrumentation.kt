@@ -27,6 +27,8 @@ internal class AnrInstrumentation(private val core: ScoutCore) {
                 var reported = false
                 while (running) {
                     if (responded.compareAndSet(true, false)) {
+                        // The main thread answered: the hang reported last is over.
+                        if (reported) runCatching { core.markInProcessHangRecovered() }
                         blockedFor = 0L
                         reported = false
                         mainHandler.post { responded.set(true) }
@@ -47,10 +49,13 @@ internal class AnrInstrumentation(private val core: ScoutCore) {
     }
 
     private fun report(blockedMs: Long) {
-        if (!core.isEnabled) return
+        if (!core.isEnabled || crashing()) return
         val mainThread = Looper.getMainLooper().thread
         val allStacks = runCatching { Thread.getAllStackTraces() }.getOrDefault(emptyMap())
         val mainStack = (allStacks[mainThread] ?: mainThread.stackTrace).joinToString("\n") { it.toString() }
+        // Checked again after the (slow) stack capture: the crash may have started meanwhile.
+        if (crashing()) return
+        val reportedAt = System.currentTimeMillis()
         core.addBreadcrumb("anr", "App not responding: ${blockedMs}ms")
         val message = "Application Not Responding"
         core.emit(
@@ -65,10 +70,16 @@ internal class AnrInstrumentation(private val core: ScoutCore) {
                 ScoutAttributes.BREADCRUMBS to core.breadcrumbs.toJson(),
                 ScoutAttributes.CRASH_TYPE to "anr",
                 ScoutAttributes.ERROR_MESSAGE to message,
+                ScoutAttributes.ANR_SOURCE to "watchdog",
             ),
             errorMessage = message,
         )
+        // Exit info reports the OS's ANR kill on the next launch; this span must be out first.
+        core.flushAfterInProcessAnr(reportedAt - blockedMs, blockedMs, android.os.Process.myPid())
     }
+
+    /** A JVM or native crash is being handled: the main thread is stopped in it, not hung. */
+    private fun crashing() = CrashInstrumentation.crashing || NativeCrashHandler.handlingCrash()
 
     private fun threadsJson(stacks: Map<Thread, Array<StackTraceElement>>): String {
         val arr = JSONArray()

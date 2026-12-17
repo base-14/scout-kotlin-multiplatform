@@ -38,10 +38,14 @@ internal class ExitInfoInstrumentation(
                             emitCrash(info, ScoutSpans.NATIVE_CRASH, "jvm_crash")
                             core.markCrashReported(info.timestamp)
                         }
-                    ApplicationExitInfo.REASON_ANR -> emitAnr(info)
+                    // The watchdog reported this hang in-process before the OS killed the app.
+                    ApplicationExitInfo.REASON_ANR ->
+                        if (!core.anrExitAlreadyReported(info.timestamp, info.pid)) emitAnr(info)
                 }
             }
             prefs.edit().putLong(KEY_LAST, newest).apply()
+            // Every earlier process's exit records are read now; a reused pid must not find its hangs.
+            core.pruneInProcessHangs(android.os.Process.myPid())
         }
     }
 
@@ -60,7 +64,7 @@ internal class ExitInfoInstrumentation(
                 "crash.importance" to info.importance,
                 "crash.pss_kb" to info.pss,
                 "crash.rss_kb" to info.rss,
-            ),
+            ) + core.sessionAttrsAt(info.timestamp),
             errorMessage = info.description ?: "crash (ApplicationExitInfo)",
         )
     }
@@ -74,6 +78,7 @@ internal class ExitInfoInstrumentation(
                 ScoutAttributes.CRASH_REASON to (info.description ?: "ANR"),
                 ScoutAttributes.CRASH_TIMESTAMP to isoUtc(info.timestamp),
                 ScoutAttributes.CRASH_TYPE to "anr",
+                ScoutAttributes.ANR_SOURCE to "exit_info",
                 ScoutAttributes.ERROR_MESSAGE to (info.description ?: "Application Not Responding"),
                 ScoutAttributes.CRASH_LAST_SCREEN to (core.lastPersistedScreenName() ?: ""),
                 ScoutAttributes.SCREEN_NAME to (core.lastPersistedScreenName() ?: ""),
@@ -89,7 +94,10 @@ internal class ExitInfoInstrumentation(
         }
         core.breadcrumbs.previousSessionJson.takeIf { it.isNotBlank() && it != "[]" }
             ?.let { attrs[ScoutAttributes.BREADCRUMBS] = it }
-        core.lastPersistedSessionAttrs()?.let { attrs.putAll(it) }
+        // The session running when the OS killed the app; else the last persisted one, as before.
+        val session = core.sessionAttrsAt(info.timestamp)
+        if (ScoutAttributes.SESSION_ID !in session) core.lastPersistedSessionAttrs()?.let { attrs.putAll(it) }
+        attrs.putAll(session)
         core.emit(ScoutSpans.ANR, attrs, errorMessage = "Application Not Responding")
     }
 

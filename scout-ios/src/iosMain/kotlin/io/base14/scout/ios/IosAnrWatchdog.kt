@@ -15,15 +15,12 @@ import platform.posix.usleep
  * detection from the single common `Scout.initialize` call (no Swift layer required).
  * A background queue posts a heartbeat onto the main queue every poll interval; if the
  * main thread doesn't service it within the threshold the hang is reported once at
- * threshold-cross. Mirrors ScoutKit's `AppHangWatchdog`.
- *
- * Follow-up (matches the Swift version): capture the hung main-thread stack via a mach
- * frame-pointer unwind; for now the ANR carries the duration only.
+ * threshold-cross, with the hung main thread's stack. Mirrors ScoutKit's `AppHangWatchdog`.
  */
 @OptIn(ExperimentalForeignApi::class)
 internal class IosAnrWatchdog(
     private val thresholdMs: Long,
-    private val report: (durationMs: Long, mainThreadStack: String) -> Unit,
+    private val report: (durationMs: Long, backtrace: IosThreadBacktrace.Backtrace) -> Unit,
 ) {
     private val running = AtomicInt(0)
     private val lastHeartbeatMs = AtomicLong(0)
@@ -55,8 +52,7 @@ internal class IosAnrWatchdog(
             val elapsedMs = nowMs() - lastHeartbeatMs.value
             if (elapsedMs >= thresholdMs) {
                 if (inHang.compareAndSet(0, 1)) {
-                    val stack = IosThreadBacktrace.capture(mainThreadPort).joinToString("\n")
-                    report(elapsedMs, stack)
+                    report(elapsedMs, IosThreadBacktrace.capture(mainThreadPort))
                 }
             } else {
                 inHang.value = 0

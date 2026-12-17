@@ -1,3 +1,5 @@
+@file:OptIn(ExperimentalObjCRefinement::class)
+
 package io.base14.scout.core
 
 import io.base14.scout.core.breadcrumb.Breadcrumb
@@ -25,6 +27,7 @@ import io.base14.scout.core.semantics.ScoutAttributes
 import io.base14.scout.core.semantics.ScoutResourceAttributes
 import io.base14.scout.core.semantics.ScoutSpans
 import io.base14.scout.core.session.SessionManager
+import io.base14.scout.core.session.SessionRecord
 import io.ktor.client.HttpClient
 import io.opentelemetry.kotlin.OpenTelemetry
 import io.opentelemetry.kotlin.context.Context
@@ -43,6 +46,7 @@ import io.opentelemetry.kotlin.tracing.export.batchSpanProcessor
 import io.opentelemetry.kotlin.tracing.export.persistingSpanProcessor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -56,6 +60,8 @@ import kotlinx.serialization.json.put
 import okio.Path
 import okio.Path.Companion.toPath
 import kotlin.concurrent.Volatile
+import kotlin.experimental.ExperimentalObjCRefinement
+import kotlin.native.HiddenFromObjC
 import kotlin.time.ExperimentalTime
 import kotlin.time.Instant
 
@@ -63,11 +69,47 @@ class ScoutCore(
     val config: ScoutConfig,
     private val store: KeyValueStore,
     private val httpClient: HttpClient,
-    platformResourceAttributes: Map<String, String> = emptyMap(),
-    cacheDirPath: String? = null,
-    clock: () -> Long = ::epochMillis,
+    platformResourceAttributes: Map<String, String>,
+    cacheDirPath: String?,
+    clock: () -> Long,
+    /**
+     * This process's facts for the foreground marker behind `app_unclean_exit`. Null in a
+     * secondary process (Android `:service` etc.), which must never read, write or clear the
+     * main process's marker.
+     */
+    private val processFacts: ProcessFacts?,
+    /** Where the foreground marker lives; its own file on Android, so its writes stay small. */
+    private val markerStore: KeyValueStore,
 ) {
+    /** The constructor as released before the foreground marker (which stays off with it); same signature. */
+    constructor(
+        config: ScoutConfig,
+        store: KeyValueStore,
+        httpClient: HttpClient,
+        platformResourceAttributes: Map<String, String> = emptyMap(),
+        cacheDirPath: String? = null,
+        clock: () -> Long = ::epochMillis,
+    ) : this(config, store, httpClient, platformResourceAttributes, cacheDirPath, clock, null, store)
+
     private val cacheDir: Path? = cacheDirPath?.toPath()
+
+    /**
+     * The previous process, when it died in the foreground. Read before the session manager
+     * below rewrites the persisted session; handed out once by [takeUncleanExit].
+     */
+    private var uncleanExitAtLaunch: UncleanExit? =
+        if (processFacts == null) {
+            null
+        } else {
+            runCatching {
+                UncleanExit.from(
+                    markerStore.getString(KEY_FOREGROUND_SINCE),
+                    store.getString(SessionManager.KEY),
+                    store.getString(KEY_ACTIVE_ROOT),
+                )
+            }.getOrNull()
+        }
+
     val sessionManager = SessionManager(config, store, clock)
     val identity = Identity(store)
     val breadcrumbs = BreadcrumbBuffer(store = store)
@@ -97,6 +139,17 @@ class ScoutCore(
     private var spanProcessor: SpanProcessor? = null
     private var logProcessor: LogRecordProcessor? = null
 
+    // Declared before [otel], whose exporter reports into them.
+    private val exportCountLock = ScoutLock()
+    private var spanExportsOk = 0L
+    private var spanExportsFailed = 0L
+
+    private fun countSpanExport(ok: Boolean) {
+        exportCountLock.withLock { if (ok) spanExportsOk++ else spanExportsFailed++ }
+    }
+
+    private fun spanExportCounts(): Pair<Long, Long> = exportCountLock.withLock { spanExportsOk to spanExportsFailed }
+
     private val otel: OpenTelemetry = createOpenTelemetry {
         serviceName = config.serviceName
         resource {
@@ -111,7 +164,9 @@ class ScoutCore(
                         httpClient,
                         config.debugLogging,
                         config.effectiveMaxRetries,
-                    ) { exportOpen }
+                        exportAllowed = { exportOpen },
+                        onExported = { ok -> runCatching { countSpanExport(ok) } },
+                    )
                 val dir = offlineDir
                 val processor = if (config.offlineBufferEnabled && dir != null) {
                     persistingSpanProcessor(
@@ -241,6 +296,8 @@ class ScoutCore(
         clearActiveRoot()
         attrLock.withLock { vitalStarts.clear() }
         markDisabledSince()
+        // The session ended on purpose: whatever happens to the process next is not a crash of it.
+        clearForegroundMarker()
         if (config.debugLogging) println("SCOUTDBG enabled=false (session ended, telemetry dropped)")
         // Flush what was recorded while enabled, then close the gate so nothing else leaves.
         flushScope.launch {
@@ -257,6 +314,7 @@ class ScoutCore(
         generation++
         exportOpen = true
         runCatching { store.remove(KEY_DISABLED_SINCE) }
+        if (inForeground) writeForegroundMarker()
         if (config.debugLogging) println("SCOUTDBG enabled=true session=${sessionManager.sessionId()}")
         val deferred = ArrayList(deferredUntilEnabled)
         deferredUntilEnabled.clear()
@@ -305,6 +363,7 @@ class ScoutCore(
         signal: Int?,
     ) {
         val millis = rawTimestamp?.trim()?.let(::crashTimestampMillis) ?: return
+        noteDeathReported(millis)
         runCatching {
             val recent = MetricKitCrashes.decode(store.getString(KEY_IN_PROCESS_CRASHES))
             recent.add(MetricKitCrashes.InProcessCrash(millis, buildVersion?.takeIf { it.isNotEmpty() }, signal))
@@ -337,6 +396,316 @@ class ScoutCore(
             if (absorbed) store.putString(KEY_IN_PROCESS_CRASHES, MetricKitCrashes.encode(recent, epochMillis()))
             absorbed
         }.getOrDefault(false)
+
+    /**
+     * Called by the in-process ANR watchdog right after it emitted an `anr`. The OS may kill the
+     * process for the same hang seconds later, so the span is exported now, off the caller's
+     * thread. Once it is, the hang is remembered, so the OS's own report of it (Android exit
+     * info's `REASON_ANR`, iOS MetricKit's hang diagnostic) is not counted again. Not remembered
+     * when the export fails: two reports of one hang beat none. With the offline buffer on, the
+     * persisting processor writes the batch to disk before it tries the upload, and a later launch
+     * uploads it if that fails, so any upload attempt counts as delivered. A periodic batch
+     * exported at the same moment moves the same counters, which errs toward double counting.
+     */
+    @HiddenFromObjC
+    fun flushAfterInProcessAnr(
+        startMillis: Long,
+        durationMs: Long,
+        pid: Int? = null,
+    ) {
+        if (!isEnabled || !shouldEmit(ScoutSpans.ANR, sessionManager.sampled())) return
+        hangLock.withLock {
+            lastHangStart = startMillis
+            lastHangRecoveredAt = null
+        }
+        flushScope.launch {
+            val (okBefore, failedBefore) = spanExportCounts()
+            runCatching { spanProcessor?.forceFlush() }
+            // The processor's flush result doesn't say whether the upload worked; the exporter does.
+            val (okAfter, failedAfter) = spanExportCounts()
+            val delivered =
+                if (offlineBuffered) {
+                    okAfter > okBefore || failedAfter > failedBefore
+                } else {
+                    okAfter > okBefore && failedAfter == failedBefore
+                }
+            if (delivered) {
+                recordInProcessHang(InProcessHangs.Hang(startMillis, durationMs, pid))
+            }
+        }
+    }
+
+    private val hangLock = ScoutLock()
+
+    /** Spans go through the persisting processor (see [flushAfterInProcessAnr]). */
+    private val offlineBuffered: Boolean get() = config.offlineBufferEnabled && offlineDir != null
+
+    /** The last hang this process reported, and when the main thread answered again after it. */
+    private var lastHangStart: Long? = null
+    private var lastHangRecoveredAt: Long? = null
+
+    private fun recordInProcessHang(hang: InProcessHangs.Hang) {
+        hangLock.withLock {
+            // It may have recovered before its export finished.
+            val recovered = if (lastHangStart == hang.startMillis) lastHangRecoveredAt else null
+            updateHangs { it.add(hang.copy(recoveredAtMillis = recovered)) }
+        }
+    }
+
+    private fun updateHangs(change: (MutableList<InProcessHangs.Hang>) -> Unit) {
+        runCatching {
+            val recent = InProcessHangs.decode(store.getString(KEY_IN_PROCESS_HANGS))
+            change(recent)
+            store.putStringDurable(KEY_IN_PROCESS_HANGS, InProcessHangs.encode(recent, epochMillis()))
+        }
+    }
+
+    /**
+     * The watchdog saw the main thread answer again after the hang it reported last. A later ANR
+     * kill of this process is then another hang, which that report must not absorb.
+     */
+    @HiddenFromObjC
+    fun markInProcessHangRecovered() {
+        hangLock.withLock {
+            val start = lastHangStart ?: return@withLock
+            if (lastHangRecoveredAt != null) return@withLock
+            val now = epochMillis()
+            lastHangRecoveredAt = now
+            updateHangs { recent ->
+                val i = recent.indexOfLast { it.startMillis == start && it.recoveredAtMillis == null }
+                if (i >= 0) recent[i] = recent[i].copy(recoveredAtMillis = now)
+            }
+        }
+    }
+
+    /**
+     * Drops hangs of processes other than [currentPid], once exit info has read their exit
+     * records: they can't match any later record, and a reused pid must not find them.
+     */
+    @HiddenFromObjC
+    fun pruneInProcessHangs(currentPid: Int) {
+        // A secondary process would drop the main process's live hangs.
+        if (processFacts == null) return
+        hangLock.withLock { updateHangs { recent -> recent.removeAll { it.pid != null && it.pid != currentPid } } }
+    }
+
+    private fun absorbHang(match: (MutableList<InProcessHangs.Hang>) -> Boolean): Boolean =
+        hangLock.withLock {
+            runCatching {
+                val recent = InProcessHangs.decode(store.getString(KEY_IN_PROCESS_HANGS))
+                val absorbed = match(recent)
+                if (absorbed) store.putStringDurable(KEY_IN_PROCESS_HANGS, InProcessHangs.encode(recent, epochMillis()))
+                absorbed
+            }.getOrDefault(false)
+        }
+
+    /**
+     * True when an exit record's ANR kill of [pid] at [exitMillis] ends a hang the watchdog
+     * already reported. Only the main process matches (and so uses up) hangs.
+     */
+    @HiddenFromObjC
+    fun anrExitAlreadyReported(
+        exitMillis: Long,
+        pid: Int? = null,
+    ): Boolean = processFacts != null && absorbHang { InProcessHangs.absorbAnrExit(it, exitMillis, pid) }
+
+    /** True when this MetricKit hang report copies a hang the watchdog already reported. */
+    @HiddenFromObjC
+    fun absorbMetricKitHang(
+        windowBegin: Long,
+        windowEnd: Long,
+        durationMs: Long,
+    ): Boolean = absorbHang { InProcessHangs.absorbMetricKitHang(it, windowBegin, windowEnd, durationMs) }
+
+    /**
+     * The session a report delivered a launch or more after the fact belongs to, for a MetricKit
+     * payload window: the recorded session running at its start, when the window is narrow
+     * enough to tell (older iOS delivered day-long ones). Otherwise the delivering session is
+     * kept. Either way `crash.session_source` says which.
+     */
+    @HiddenFromObjC
+    fun metricKitSessionAttrs(
+        windowBegin: Long,
+        windowEnd: Long,
+    ): Map<String, Any> {
+        // MetricKit rounds the window start down to the minute.
+        val crashed =
+            if (windowEnd - windowBegin in 0..MAX_SESSION_WINDOW_MS) {
+                sessionManager.sessionAt(windowBegin, roundedToMinute = true)
+            } else {
+                null
+            }
+        return crashedSessionAttrs(crashed)
+    }
+
+    /** As [metricKitSessionAttrs], for a crash whose time is known (KSCrash). */
+    @HiddenFromObjC
+    fun crashTimeSessionAttrs(rawTimestamp: String?): Map<String, Any> {
+        val millis = rawTimestamp?.trim()?.let(::crashTimestampMillis)
+        return crashedSessionAttrs(millis?.let(sessionManager::sessionAt))
+    }
+
+    /** As [crashTimeSessionAttrs], for a time in epoch milliseconds (an exit record's). */
+    @HiddenFromObjC
+    fun sessionAttrsAt(epochMillis: Long): Map<String, Any> = crashedSessionAttrs(sessionManager.sessionAt(epochMillis))
+
+    private fun crashedSessionAttrs(crashed: SessionRecord?): Map<String, Any> =
+        if (crashed == null) {
+            mapOf(ScoutAttributes.CRASH_SESSION_SOURCE to SESSION_AT_DELIVERY)
+        } else {
+            mapOf(
+                ScoutAttributes.SESSION_ID to crashed.id,
+                ScoutAttributes.SESSION_START_TIME to isoUtc(crashed.startedAt),
+                ScoutAttributes.CRASH_SESSION_SOURCE to SESSION_AT_CRASH,
+            )
+        }
+
+    @Volatile private var inForeground = false
+
+    /** Whether this process wrote the foreground marker (and so may clear it). */
+    @Volatile private var foregroundMarkerWritten = false
+
+    /**
+     * Marker writes, off the caller's (main) thread and one at a time, so they land in the order
+     * they were made: a late arming write must not undo a clearing one.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val markerScope = CoroutineScope(Dispatchers.Default.limitedParallelism(1) + SupervisorJob())
+
+    private fun writeMarker(block: () -> Unit) {
+        markerScope.launch { runCatching(block) }
+    }
+
+    /** Waits for the marker writes made so far (tests). */
+    internal suspend fun awaitMarkerWrites() = markerScope.launch {}.join()
+
+    /**
+     * The app became active. Until [markBackground], a death of this process is reported on the
+     * next launch as `app_unclean_exit` unless a crash handler reports it.
+     */
+    @HiddenFromObjC
+    fun markForeground() {
+        if (processFacts == null) return
+        enableLock.withLock {
+            inForeground = true
+            if (isEnabled) writeForegroundMarker()
+        }
+    }
+
+    /** The app stopped being active (background, app switcher) or is shutting down cleanly. */
+    @HiddenFromObjC
+    fun markBackground() {
+        if (processFacts == null) return
+        enableLock.withLock {
+            inForeground = false
+            clearForegroundMarker()
+        }
+    }
+
+    private fun writeForegroundMarker() {
+        val facts = processFacts ?: return
+        if (foregroundMarkerWritten) return
+        val raw = UncleanExit.encodeMarker(ForegroundMarker.of(epochMillis(), facts))
+        writeMarker { markerStore.putStringDurable(KEY_FOREGROUND_SINCE, raw) }
+        foregroundMarkerWritten = true
+    }
+
+    /** Only this process's marker: a launch that starts disabled leaves the previous one for later. */
+    private fun clearForegroundMarker() {
+        if (!foregroundMarkerWritten) return
+        writeMarker { markerStore.removeDurable(KEY_FOREGROUND_SINCE) }
+        foregroundMarkerWritten = false
+    }
+
+    private val deathLock = ScoutLock()
+    private val reportedDeaths = ArrayList<Long>()
+
+    /**
+     * A crash of an earlier process was reported this launch, at [epochMillis] (its crash time).
+     * The previous process's unclean exit is then not reported as well.
+     */
+    @HiddenFromObjC
+    fun noteDeathReported(epochMillis: Long) {
+        deathLock.withLock { reportedDeaths.add(epochMillis) }
+    }
+
+    /**
+     * The previous process's death in the foreground, when nothing else explains it: no crash
+     * was reported for a time after it came to the foreground (JVM replay, NDK drain, KSCrash
+     * drain and exit info mark theirs), the device didn't reboot and the app and OS weren't
+     * updated in between, no debugger ran it, the watchdog didn't report it dying in a hang, and
+     * that death wasn't already reported. Run after the crash replays. Handed out once.
+     */
+    @HiddenFromObjC
+    fun takeUncleanExit(): UncleanExit? {
+        val facts = processFacts ?: return null
+        val exit =
+            enableLock.withLock {
+                val e = uncleanExitAtLaunch?.takeIf { isEnabled } ?: return@withLock null
+                uncleanExitAtLaunch = null
+                // Used up, unless this launch already replaced it with its own.
+                writeMarker {
+                    if (markerStore.getString(KEY_FOREGROUND_SINCE) == e.markerRaw) markerStore.removeDurable(KEY_FOREGROUND_SINCE)
+                }
+                e
+            } ?: return null
+        if (occurredWhileDisabled(exit.foregroundSinceMillis)) return null
+        if (exit.explainedBy(facts)) return null
+        if (markerStore.getString(KEY_UNCLEAN_EXIT_REPORTED_SESSION) == reportedKey(exit)) return null
+        val since = exit.foregroundSinceMillis - DEATH_CLOCK_SLACK_MS
+        val reported = deathLock.withLock { reportedDeaths.any { it >= since } } || readReportedCrashes().any { it >= since }
+        if (reported || diedInReportedHang(exit)) return null
+        return exit
+    }
+
+    /**
+     * The watchdog reported a hang of the dead process after it came to the foreground and saw
+     * no recovery: the OS killed it for that ANR (before Android 11 no exit record says so), and
+     * the anr already counts the death. A hang whose export failed was never saved, so that
+     * death is still reported: two reports beat none.
+     */
+    private fun diedInReportedHang(exit: UncleanExit): Boolean {
+        val pid = exit.pid ?: return false
+        return hangLock.withLock {
+            InProcessHangs.decode(store.getString(KEY_IN_PROCESS_HANGS)).any {
+                it.pid == pid && it.recoveredAtMillis == null && it.reportedAtMillis >= exit.foregroundSinceMillis
+            }
+        }
+    }
+
+    /**
+     * One report per death. Unlike scout-react (session only), keyed on the foreground stretch
+     * too, so two deaths in one session (resumed by the next launch) are both reported.
+     */
+    private fun reportedKey(exit: UncleanExit) = "${exit.sessionId}@${exit.foregroundSinceMillis}"
+
+    /**
+     * Emits `app_unclean_exit` for [exit], in the session that died, at its last activity, as
+     * scout-react does. Not error-class: it is gated by the dead session's own sampling decision,
+     * never the current one's.
+     */
+    @HiddenFromObjC
+    fun emitUncleanExit(
+        exit: UncleanExit,
+        osReasonName: String? = null,
+    ) {
+        if (!isEnabled) return
+        val attrs = LinkedHashMap<String, Any>()
+        attrs[ScoutAttributes.SESSION_ID] = exit.sessionId
+        attrs[ScoutAttributes.SESSION_START_TIME] = exit.sessionStartIso
+        attrs[ScoutAttributes.CRASH_PREVIOUS_SESSION_ID] = exit.sessionId
+        attrs[ScoutAttributes.CRASH_STARTED_AT] = exit.sessionStartIso
+        attrs[ScoutAttributes.CRASH_TIMESTAMP] = isoUtc(exit.lastActiveMillis)
+        attrs[ScoutAttributes.CRASH_STATUS] = "session_marker"
+        attrs[ScoutAttributes.CRASH_TYPE] = "unclean_termination"
+        exit.lastScreen?.let { attrs[ScoutAttributes.CRASH_LAST_SCREEN] = it }
+        attrs[ScoutAttributes.BREADCRUMBS] = breadcrumbs.previousSessionJson
+        osReasonName?.let { attrs[ScoutAttributes.CRASH_OS_REASON_NAME] = it }
+        val at = exit.lastActiveMillis * 1_000_000L
+        emitSpanAs(exit.sampled, ScoutSpans.APP_UNCLEAN_EXIT, attrs, at, at, StatusData.Unset, SpanKind.INTERNAL)
+        val key = reportedKey(exit)
+        writeMarker { markerStore.putStringDurable(KEY_UNCLEAN_EXIT_REPORTED_SESSION, key) }
+    }
 
     @OptIn(ExperimentalTime::class)
     private fun crashTimestampMillis(raw: String): Long? {
@@ -555,7 +924,19 @@ class ScoutCore(
         kind: SpanKind = SpanKind.INTERNAL,
     ) {
         if (!isEnabled) return
-        val sampled = sessionManager.sampled()
+        emitSpanAs(sessionManager.sampled(), name, attributes, startNanos, endNanos, status, kind)
+    }
+
+    /** [emitSpan] under the sampling decision [sampled] (another session's, for a dead one). */
+    private fun emitSpanAs(
+        sampled: Boolean,
+        name: String,
+        attributes: Map<String, Any>,
+        startNanos: Long,
+        endNanos: Long,
+        status: StatusData,
+        kind: SpanKind,
+    ) {
         if (!shouldEmit(name, sampled)) return
         val all = commonAttributes(sampled).apply { putAll(attributes) }
         if (!passesBeforeSend(name, all)) return
@@ -800,6 +1181,11 @@ class ScoutCore(
 
     private val crashJson = Json { ignoreUnknownKeys = true }
 
+    /** Kept for compatibility: still counted, no longer used to drop exit-info copies. */
+    @Deprecated("Crashes already reported are recognised by their time (markCrashReported / crashAlreadyReported).")
+    @Volatile
+    var nativeCrashesCapturedThisLaunch: Int = 0
+
     private val initEpochMillis = epochMillis()
 
     fun msSinceInit(): Long = epochMillis() - initEpochMillis
@@ -826,6 +1212,7 @@ class ScoutCore(
     private val reportedCrashesFile: Path? = cacheDir?.div("scout_reported_crashes")
 
     fun markCrashReported(epochMillis: Long) {
+        noteDeathReported(epochMillis)
         val f = reportedCrashesFile ?: return
         val dir = cacheDir ?: return
         runCatching {
@@ -1117,6 +1504,21 @@ class ScoutCore(
     private companion object {
         const val KEY_PENDING_CRASH = "scout.pending_crash"
         const val KEY_IN_PROCESS_CRASHES = "scout.ios.in_process_crashes"
+        const val KEY_IN_PROCESS_HANGS = "scout.in_process_hangs"
+        const val KEY_FOREGROUND_SINCE = "scout.foreground_since"
+        const val KEY_UNCLEAN_EXIT_REPORTED_SESSION = "scout.unclean_exit.reported_session"
+
+        /** A crash report's time and the foreground marker's come from the same wall clock. */
+        const val DEATH_CLOCK_SLACK_MS = 1_000L
+
+        /** `crash.session_source`: the session recorded as running when it happened. */
+        const val SESSION_AT_CRASH = "crash_time"
+
+        /** `crash.session_source`: no recorded session covers it; the delivering one is used. */
+        const val SESSION_AT_DELIVERY = "delivery"
+
+        /** MetricKit payload windows wider than this don't say closely enough when it happened. */
+        const val MAX_SESSION_WINDOW_MS = 5L * 60_000
         const val KEY_ACTIVE_ROOT = "scout.active_root"
         const val KEY_CRASH_EPOCH_MILLIS = "scout.crash_epoch_millis"
         const val REPORTED_CRASH_LIMIT = 50

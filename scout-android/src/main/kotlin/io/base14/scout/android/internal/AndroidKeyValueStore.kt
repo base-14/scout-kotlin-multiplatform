@@ -3,8 +3,11 @@ package io.base14.scout.android.internal
 import android.content.Context
 import io.base14.scout.core.platform.KeyValueStore
 
-internal class AndroidKeyValueStore(context: Context) : KeyValueStore {
-    private val prefs = context.getSharedPreferences("scout_rum", Context.MODE_PRIVATE)
+internal class AndroidKeyValueStore(
+    context: Context,
+    name: String = "scout_rum",
+) : KeyValueStore {
+    private val prefs = context.getSharedPreferences(name, Context.MODE_PRIVATE)
 
     override fun getString(key: String): String? = prefs.getString(key, null)
 
@@ -25,5 +28,10 @@ internal class AndroidKeyValueStore(context: Context) : KeyValueStore {
 
     override fun remove(key: String) {
         prefs.edit().remove(key).apply()
+    }
+
+    @android.annotation.SuppressLint("ApplySharedPref")
+    override fun removeDurable(key: String) {
+        prefs.edit().remove(key).commit()
     }
 }

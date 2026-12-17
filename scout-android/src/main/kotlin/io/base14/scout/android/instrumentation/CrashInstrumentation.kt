@@ -10,11 +10,7 @@ import io.base14.scout.core.semantics.ScoutSpans
 
 internal class CrashInstrumentation(private val core: ScoutCore) {
     fun install() {
-        val previous = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            runCatching { report(thread, throwable) }
-            previous?.uncaughtException(thread, throwable)
-        }
+        Thread.setDefaultUncaughtExceptionHandler(chain(Thread.getDefaultUncaughtExceptionHandler(), ::report))
     }
 
     private fun report(
@@ -45,6 +41,32 @@ internal class CrashInstrumentation(private val core: ScoutCore) {
     }
 
     companion object {
+        /** Uncaught exceptions being handled now, on any thread. */
+        private val inFlight = java.util.concurrent.atomic.AtomicInteger()
+
+        /** True while an uncaught exception is being handled; the process is usually going down. */
+        val crashing: Boolean get() = inFlight.get() > 0
+
+        /**
+         * Reports, then hands the exception to [previous]. [crashing] is set first: the system
+         * crash handler that runs next can hold the main thread for seconds (crash dialog), which
+         * the ANR watchdog would otherwise report as an anr. Counted, so a handler that returns
+         * (an app handler that keeps the process alive, or none on a background thread) doesn't
+         * clear it while another thread's crash is still in flight.
+         */
+        internal fun chain(
+            previous: Thread.UncaughtExceptionHandler?,
+            report: (Thread, Throwable) -> Unit,
+        ) = Thread.UncaughtExceptionHandler { thread, throwable ->
+            inFlight.incrementAndGet()
+            try {
+                runCatching { report(thread, throwable) }
+                previous?.uncaughtException(thread, throwable)
+            } finally {
+                inFlight.decrementAndGet()
+            }
+        }
+
         fun reportHandled(
             core: ScoutCore,
             t: Throwable,

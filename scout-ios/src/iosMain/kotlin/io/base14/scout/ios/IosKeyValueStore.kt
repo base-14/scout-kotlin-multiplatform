@@ -20,4 +20,9 @@ class IosKeyValueStore(
         defaults.setObject(value, forKey = key)
         defaults.synchronize()
     }
+
+    override fun removeDurable(key: String) {
+        defaults.removeObjectForKey(key)
+        defaults.synchronize()
+    }
 }

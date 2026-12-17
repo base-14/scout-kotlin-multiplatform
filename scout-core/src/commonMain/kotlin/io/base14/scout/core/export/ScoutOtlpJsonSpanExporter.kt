@@ -15,11 +15,22 @@ class ScoutOtlpJsonSpanExporter(
     endpoint: String,
     private val extraHeaders: Map<String, String>,
     private val httpClient: HttpClient,
-    private val debug: Boolean = false,
-    private val maxRetries: Int = 0,
+    private val debug: Boolean,
+    private val maxRetries: Int,
     /** Checked before every upload; false (RUM disabled) fails the batch without a request. */
-    private val exportAllowed: () -> Boolean = { true },
+    private val exportAllowed: () -> Boolean,
+    /** Told whether each upload reached the collector. */
+    private val onExported: (Boolean) -> Unit,
 ) : SpanExporter {
+    /** The constructor as released before [onExported]; it keeps that signature. */
+    constructor(
+        endpoint: String,
+        extraHeaders: Map<String, String>,
+        httpClient: HttpClient,
+        debug: Boolean = false,
+        maxRetries: Int = 0,
+        exportAllowed: () -> Boolean = { true },
+    ) : this(endpoint, extraHeaders, httpClient, debug, maxRetries, exportAllowed, {})
 
     private val url = endpoint.trimEnd('/') + "/v1/traces"
 
@@ -44,9 +55,13 @@ class ScoutOtlpJsonSpanExporter(
                 if (debug) println("SCOUTDBG spans n=${telemetry.size} -> $url EXCEPTION ${t::class.simpleName}: ${t.message}")
                 false
             }
-            if (ok) return OperationResultCode.Success
+            if (ok) {
+                onExported(true)
+                return OperationResultCode.Success
+            }
             attempt++
         }
+        onExported(false)
         return OperationResultCode.Failure
     }
 
