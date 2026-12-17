@@ -70,6 +70,21 @@ class CrashReplaySimulationTest {
     }
 
     @Test
+    fun replayCountsTheReportsItFoundAndFindsNoneTheSecondTime() {
+        val store = InMemoryKeyValueStore()
+        launch(store).persistCrash(
+            mapOf(
+                "marker" to "count",
+                ScoutAttributes.ERROR_TYPE to "java.lang.IllegalStateException",
+                ScoutAttributes.ERROR_MESSAGE to "boom",
+            ),
+        )
+        val next = launch(store)
+        assertEquals(1, next.replayPendingCrashes())
+        assertEquals(0, next.replayPendingCrashes())
+    }
+
+    @Test
     fun jvmCrashReplaysAsNativeCrashWithItsStack() {
         val store = InMemoryKeyValueStore()
         val stack = "java.lang.IllegalStateException: boom\n\tat a.b.c.d(SourceFile:12)"
