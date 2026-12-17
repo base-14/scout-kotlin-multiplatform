@@ -86,6 +86,7 @@ extension Scout {
         public static let crashSignalNumber = "crash.signal_number"
         public static let crashSessionSource = "crash.session_source"
         public static let crashOsReasonName = "crash.os_reason_name"
+        public static let crashLegacySibling = "crash.legacy_sibling"
 
         public static let anrDuration = "anr.duration"
         public static let anrThreshold = "anr.threshold"

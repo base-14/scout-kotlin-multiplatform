@@ -107,15 +107,58 @@ class UncleanExitSimulationTest {
     }
 
     @Test
-    fun aSessionResumedByTheNextLaunchIsReportedOnce() {
+    fun aSecondDeathInAResumedSessionIsReportedToo() {
         val store = InMemoryKeyValueStore()
-        dieInForeground(store)
+        val first = dieInForeground(store).sessionId
         // The next launch resumes the session (same id), reports it, and dies in the foreground too.
         val next = launch(store)
         next.reportUncleanExit("first")
+        Thread.sleep(5)
         next.markForeground()
         next.settle()
-        assertNull(launch(store).takeUncleanExit(), "one dead session, one report")
+        val second = launch(store).takeUncleanExit()
+        assertEquals(first, second?.sessionId, "a second death in the same session")
+    }
+
+    @Test
+    fun oneDeathIsNeverReportedTwice() {
+        val store = InMemoryKeyValueStore()
+        dieInForeground(store)
+        val marker = store.getString("scout.foreground_since")!!
+        launch(store).reportUncleanExit("once")
+        // The marker's removal never landed (killed right after the report).
+        store.putString("scout.foreground_since", marker)
+        assertNull(launch(store).takeUncleanExit())
+    }
+
+    @Test
+    fun aDeathInAHangTheWatchdogReportedIsNotAlsoAnUncleanExit() {
+        val store = InMemoryKeyValueStore()
+        val dying = dieInForeground(store)
+        // Before Android 11: the OS killed it for the ANR; no exit record says so.
+        dying.emitSpan(ScoutSpans.ANR, mapOf("marker" to "hung"))
+        dying.flushAfterInProcessAnr(System.currentTimeMillis() - 5_000, 5_000, pid = facts.pid)
+        awaitHangSaved(store)
+        assertNull(launch(store).takeUncleanExit())
+    }
+
+    @Test
+    fun aDeathAfterTheHangRecoveredIsStillAnUncleanExit() {
+        val store = InMemoryKeyValueStore()
+        val dying = dieInForeground(store)
+        dying.emitSpan(ScoutSpans.ANR, mapOf("marker" to "recovered"))
+        dying.flushAfterInProcessAnr(System.currentTimeMillis() - 5_000, 5_000, pid = facts.pid)
+        awaitHangSaved(store)
+        dying.markInProcessHangRecovered()
+        assertNotNull(launch(store).takeUncleanExit())
+    }
+
+    private fun awaitHangSaved(store: KeyValueStore) {
+        val deadline = System.currentTimeMillis() + 10_000
+        while (store.getString("scout.in_process_hangs")?.contains("\"p\":4242") != true) {
+            check(System.currentTimeMillis() < deadline) { "hang not saved" }
+            Thread.sleep(50)
+        }
     }
 
     @Test

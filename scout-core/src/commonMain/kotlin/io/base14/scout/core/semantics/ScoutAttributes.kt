@@ -71,6 +71,7 @@ object ScoutAttributes {
     const val CRASH_SIGNAL_NUMBER = "crash.signal_number"
     const val CRASH_SESSION_SOURCE = "crash.session_source"
     const val CRASH_OS_REASON_NAME = "crash.os_reason_name"
+    const val CRASH_LEGACY_SIBLING = "crash.legacy_sibling"
 
     const val ANR_DURATION = "anr.duration"
     const val ANR_THRESHOLD = "anr.threshold"

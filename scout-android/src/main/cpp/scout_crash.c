@@ -264,8 +264,11 @@ static int scout_arm_timeout(int *timer_id, int seconds) {
 }
 
 static void scout_handler(int sig, siginfo_t *info, void *uc) {
-    if (g_handling) _exit(1);
-    g_handling_since = scout_monotonic_seconds(); // clock_gettime is async-signal-safe
+    long now = scout_monotonic_seconds(); // clock_gettime is async-signal-safe
+    // A fault inside the handler: give up. An earlier crash whose chained handler recovered (the
+    // process lived on) long ago: this is a fresh crash, handled as one.
+    if (g_handling && now - g_handling_since < SCOUT_HANDLING_MAX_SECONDS) _exit(1);
+    g_handling_since = now;
     g_handling = 1;
 
     int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);

@@ -133,6 +133,15 @@ From `commonMain` (scout-kmp): `ScoutConfig(enabled = â€¦)`, `Scout.setEnabled(â
   process takes its own `enabled` from its own config; it is not propagated across processes yet.
   The WebView bridge does not follow it yet either.
 
+## iOS crashes and the app_crash sibling
+
+iOS reports each crash KSCrash catches as a `native_crash`. For compatibility with releases before
+0.1.15 it also sends an `app_crash` for the same crash, marked `crash.legacy_sibling = "true"`, so
+existing filters and dashboards keyed on `app_crash` keep working; the RUM crash view counts the
+`native_crash` only. To stop sending the sibling, pass `emitAppCrashSibling: false` to
+`Scout.start` (Swift), or set `emitIosAppCrashSibling = false` in `ScoutConfig` (KMP). Android
+sends `native_crash` only.
+
 ## Filtering data before it's sent
 
 `beforeSend` is your app's last look at every span, log and metric before it leaves the device.

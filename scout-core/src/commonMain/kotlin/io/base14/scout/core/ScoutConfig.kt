@@ -82,6 +82,14 @@ data class ScoutConfig(
      * wants on every launch. Flip it at runtime with `Scout.setEnabled`.
      */
     val enabled: Boolean = true,
+
+    /**
+     * iOS: also send each KSCrash crash as an `app_crash` span (with `crash.legacy_sibling` =
+     * "true") next to its `native_crash`, as releases before 0.1.15 did, so filters and
+     * dashboards keyed on `app_crash` keep working. The RUM crash view counts the native_crash
+     * only. Turn off once nothing relies on it. No effect on Android.
+     */
+    val emitIosAppCrashSibling: Boolean = true,
 ) {
     val effectiveExportIntervalSeconds: Int get() = exportIntervalSeconds.coerceAtLeast(1)
     val effectiveMaxExportBatchSize: Int get() = maxExportBatchSize.coerceAtLeast(1)

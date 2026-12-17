@@ -21,14 +21,18 @@ import kotlin.test.assertTrue
 class HangDedupeSimulationTest {
     private lateinit var sink: OtlpSink
 
+    private lateinit var cacheDir: java.io.File
+
     @BeforeTest
     fun start() {
         sink = OtlpSink()
+        cacheDir = java.nio.file.Files.createTempDirectory("scout-hang").toFile()
     }
 
     @AfterTest
     fun stop() {
         sink.close()
+        cacheDir.deleteRecursively()
     }
 
     private fun launch(
@@ -36,6 +40,7 @@ class HangDedupeSimulationTest {
         endpoint: String = sink.baseUrl,
         clock: () -> Long = System::currentTimeMillis,
         processFacts: ProcessFacts? = ProcessFacts(pid = 5151),
+        offline: Boolean = false,
     ) = ScoutCore(
         config =
         ScoutConfig(
@@ -44,11 +49,12 @@ class HangDedupeSimulationTest {
             sessionSampleRate = 100.0,
             // Long enough that only the forced flush can export within the test.
             exportIntervalSeconds = 60,
+            offlineBufferEnabled = offline,
         ),
         store = store,
         httpClient = HttpClient(CIO),
         platformResourceAttributes = emptyMap(),
-        cacheDirPath = null,
+        cacheDirPath = if (offline) cacheDir.absolutePath else null,
         clock = clock,
         processFacts = processFacts,
         markerStore = store,
@@ -134,6 +140,26 @@ class HangDedupeSimulationTest {
         assertFalse(service.anrExitAlreadyReported(start + 10_000, pid = 4242))
         assertTrue(store.getString("scout.in_process_hangs")!!.contains("\"p\":4242"), "the main process's hang is kept")
         assertTrue(launch(store).anrExitAlreadyReported(start + 10_000, pid = 4242))
+    }
+
+    @Test
+    fun withTheOfflineBufferTheExportedHangIsRecorded() = assertBufferedHangRecorded(sink.baseUrl, "buffered-sent")
+
+    /** Written to the buffer before the upload is tried, so a later launch delivers it. */
+    @Test
+    fun withTheOfflineBufferAHangWhoseUploadFailedIsRecordedToo() = assertBufferedHangRecorded("http://127.0.0.1:9", "buffered-kept")
+
+    private fun assertBufferedHangRecorded(
+        endpoint: String,
+        marker: String,
+    ) {
+        val store = InMemoryKeyValueStore()
+        val scout = launch(store, endpoint = endpoint, offline = true)
+        val start = System.currentTimeMillis() - 5_000
+        scout.emitSpan(ScoutSpans.ANR, mapOf("marker" to marker))
+        scout.flushAfterInProcessAnr(start, 5_000, pid = 4242)
+        awaitTrue { store.getString("scout.in_process_hangs")?.contains("\"p\":4242") == true }
+        assertTrue(launch(store).anrExitAlreadyReported(start + 13_000, pid = 4242))
     }
 
     @Test

@@ -402,7 +402,10 @@ class ScoutCore(
      * process for the same hang seconds later, so the span is exported now, off the caller's
      * thread. Once it is, the hang is remembered, so the OS's own report of it (Android exit
      * info's `REASON_ANR`, iOS MetricKit's hang diagnostic) is not counted again. Not remembered
-     * when the export fails: two reports of one hang beat none.
+     * when the export fails: two reports of one hang beat none. With the offline buffer on, the
+     * persisting processor writes the batch to disk before it tries the upload, and a later launch
+     * uploads it if that fails, so any upload attempt counts as delivered. A periodic batch
+     * exported at the same moment moves the same counters, which errs toward double counting.
      */
     @HiddenFromObjC
     fun flushAfterInProcessAnr(
@@ -420,13 +423,22 @@ class ScoutCore(
             runCatching { spanProcessor?.forceFlush() }
             // The processor's flush result doesn't say whether the upload worked; the exporter does.
             val (okAfter, failedAfter) = spanExportCounts()
-            if (okAfter > okBefore && failedAfter == failedBefore) {
+            val delivered =
+                if (offlineBuffered) {
+                    okAfter > okBefore || failedAfter > failedBefore
+                } else {
+                    okAfter > okBefore && failedAfter == failedBefore
+                }
+            if (delivered) {
                 recordInProcessHang(InProcessHangs.Hang(startMillis, durationMs, pid))
             }
         }
     }
 
     private val hangLock = ScoutLock()
+
+    /** Spans go through the persisting processor (see [flushAfterInProcessAnr]). */
+    private val offlineBuffered: Boolean get() = config.offlineBufferEnabled && offlineDir != null
 
     /** The last hang this process reported, and when the main thread answered again after it. */
     private var lastHangStart: Long? = null
@@ -482,7 +494,7 @@ class ScoutCore(
             runCatching {
                 val recent = InProcessHangs.decode(store.getString(KEY_IN_PROCESS_HANGS))
                 val absorbed = match(recent)
-                if (absorbed) store.putString(KEY_IN_PROCESS_HANGS, InProcessHangs.encode(recent, epochMillis()))
+                if (absorbed) store.putStringDurable(KEY_IN_PROCESS_HANGS, InProcessHangs.encode(recent, epochMillis()))
                 absorbed
             }.getOrDefault(false)
         }
@@ -621,9 +633,8 @@ class ScoutCore(
      * The previous process's death in the foreground, when nothing else explains it: no crash
      * was reported for a time after it came to the foreground (JVM replay, NDK drain, KSCrash
      * drain and exit info mark theirs), the device didn't reboot and the app and OS weren't
-     * updated in between, no debugger ran it, and its session wasn't already reported (a
-     * session resumed by the next launch keeps its id). Run after the crash replays. Handed out
-     * once.
+     * updated in between, no debugger ran it, the watchdog didn't report it dying in a hang, and
+     * that death wasn't already reported. Run after the crash replays. Handed out once.
      */
     @HiddenFromObjC
     fun takeUncleanExit(): UncleanExit? {
@@ -640,11 +651,33 @@ class ScoutCore(
             } ?: return null
         if (occurredWhileDisabled(exit.foregroundSinceMillis)) return null
         if (exit.explainedBy(facts)) return null
-        if (markerStore.getString(KEY_UNCLEAN_EXIT_REPORTED_SESSION) == exit.sessionId) return null
+        if (markerStore.getString(KEY_UNCLEAN_EXIT_REPORTED_SESSION) == reportedKey(exit)) return null
         val since = exit.foregroundSinceMillis - DEATH_CLOCK_SLACK_MS
         val reported = deathLock.withLock { reportedDeaths.any { it >= since } } || readReportedCrashes().any { it >= since }
-        return exit.takeUnless { reported }
+        if (reported || diedInReportedHang(exit)) return null
+        return exit
     }
+
+    /**
+     * The watchdog reported a hang of the dead process after it came to the foreground and saw
+     * no recovery: the OS killed it for that ANR (before Android 11 no exit record says so), and
+     * the anr already counts the death. A hang whose export failed was never saved, so that
+     * death is still reported: two reports beat none.
+     */
+    private fun diedInReportedHang(exit: UncleanExit): Boolean {
+        val pid = exit.pid ?: return false
+        return hangLock.withLock {
+            InProcessHangs.decode(store.getString(KEY_IN_PROCESS_HANGS)).any {
+                it.pid == pid && it.recoveredAtMillis == null && it.reportedAtMillis >= exit.foregroundSinceMillis
+            }
+        }
+    }
+
+    /**
+     * One report per death. Unlike scout-react (session only), keyed on the foreground stretch
+     * too, so two deaths in one session (resumed by the next launch) are both reported.
+     */
+    private fun reportedKey(exit: UncleanExit) = "${exit.sessionId}@${exit.foregroundSinceMillis}"
 
     /**
      * Emits `app_unclean_exit` for [exit], in the session that died, at its last activity, as
@@ -670,8 +703,8 @@ class ScoutCore(
         osReasonName?.let { attrs[ScoutAttributes.CRASH_OS_REASON_NAME] = it }
         val at = exit.lastActiveMillis * 1_000_000L
         emitSpanAs(exit.sampled, ScoutSpans.APP_UNCLEAN_EXIT, attrs, at, at, StatusData.Unset, SpanKind.INTERNAL)
-        val sessionId = exit.sessionId
-        writeMarker { markerStore.putStringDurable(KEY_UNCLEAN_EXIT_REPORTED_SESSION, sessionId) }
+        val key = reportedKey(exit)
+        writeMarker { markerStore.putStringDurable(KEY_UNCLEAN_EXIT_REPORTED_SESSION, key) }
     }
 
     @OptIn(ExperimentalTime::class)

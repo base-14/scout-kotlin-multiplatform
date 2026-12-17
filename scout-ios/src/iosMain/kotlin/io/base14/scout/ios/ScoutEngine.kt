@@ -45,6 +45,19 @@ object ScoutEngine {
         pendingBeforeSend = beforeSend
     }
 
+    @Volatile private var pendingEmitIosAppCrashSibling: Boolean? = null
+
+    /**
+     * `ScoutConfig.emitIosAppCrashSibling` for the next [configure], set like [setBeforeSend] so
+     * the `configure` argument list stays as it was. No effect once initialized.
+     */
+    fun setEmitIosAppCrashSibling(value: Boolean) {
+        if (core != null) return
+        pendingEmitIosAppCrashSibling = value
+    }
+
+    internal fun emitsAppCrashSibling(): Boolean = core?.config?.emitIosAppCrashSibling ?: true
+
     // The collector endpoint, exposed so HTTP instrumentation can skip the SDK's own
     // telemetry uploads (otherwise every export is captured as a new http.request → loop).
     var collectorEndpoint: String = ""
@@ -155,7 +168,7 @@ object ScoutEngine {
         if (core != null) return
         val effective = pendingEnabled.applyTo(config).let { c ->
             pendingBeforeSend?.let { c.copy(beforeSend = it) } ?: c
-        }
+        }.let { c -> pendingEmitIosAppCrashSibling?.let { c.copy(emitIosAppCrashSibling = it) } ?: c }
         if (effective.enableCrashTracking) IosCrashReporter.install()
         collectorEndpoint = effective.endpoint
         val created = ScoutCore(

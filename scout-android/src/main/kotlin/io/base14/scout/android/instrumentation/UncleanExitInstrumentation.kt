@@ -5,6 +5,8 @@ import android.app.Application
 import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -25,7 +27,12 @@ internal class UncleanExitInstrumentation(
     private val core: ScoutCore,
 ) : DefaultLifecycleObserver {
     fun install() {
-        ProcessLifecycleOwner.get().lifecycle.addObserver(this)
+        // ProcessLifecycleOwner only takes observers on the main thread; Scout may start off it.
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            ProcessLifecycleOwner.get().lifecycle.addObserver(this)
+        } else {
+            Handler(Looper.getMainLooper()).post { runCatching { ProcessLifecycleOwner.get().lifecycle.addObserver(this) } }
+        }
     }
 
     override fun onStart(owner: LifecycleOwner) = core.markForeground()

@@ -81,7 +81,10 @@ internal object IosCrashReporter {
             attrs[ScoutAttributes.ERROR_HANDLING] = "unhandled"
             attrs[ScoutAttributes.ERROR_SOURCE_TYPE] = "ios"
             ScoutEngine.reportNativeCrash(attrs, ScoutEngine.crashTimeSessionAttrs(parsed["crash_timestamp"]), null)
-            ScoutEngine.emitAppCrashSibling(sibling)
+            if (ScoutEngine.emitsAppCrashSibling()) {
+                sibling[ScoutAttributes.CRASH_LEGACY_SIBLING] = "true"
+                ScoutEngine.emitAppCrashSibling(sibling)
+            }
             // MetricKit reports a fatal crash again on a later launch; remembered so that copy is
             // dropped. User-reported and deadlock reports don't end the process, so MetricKit has none.
             if (attrs["crash.type"] in FATAL_TYPES) {
