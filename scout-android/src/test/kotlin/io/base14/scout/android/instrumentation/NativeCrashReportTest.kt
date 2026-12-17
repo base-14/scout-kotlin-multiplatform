@@ -106,6 +106,22 @@ class NativeCrashReportTest {
     }
 
     @Test
+    fun theHandlersStrippedLrWinsOverTheMask() {
+        // A 39-bit-VA kernel: PAC bits 39-47 survive the 48-bit mask; xpaclri in the handler
+        // removed them.
+        val r =
+            NativeCrashReport.parse(
+                """
+                signal 11 SIGSEGV code 1 fault_addr 0x0
+                registers x0=0x0 pc=0x0 lr=0x3d7f2b3516ac
+                lr_stripped 0x762b3516ac
+                """.trimIndent(),
+            )
+        assertEquals(listOf("#00 pc 0x0", "#01 pc 0x762b3516ac"), r.frames)
+        assertEquals("0x3d7f2b3516ac", r.registers["lr"], "the register as it was")
+    }
+
+    @Test
     fun a32BitThumbLrLosesItsThumbBit() {
         val r =
             NativeCrashReport.parse(
