@@ -190,7 +190,11 @@ object ScoutEngine {
             currentScreenName?.let { m[ScoutAttributes.SCREEN_NAME] = it }
             m
         }
+        // Taken before the watchdog starts, which saves the next one under the same key.
+        val unfinishedHang = takePendingHang()
         instrumentation = IosInstrumentation(created, processStartNanos).also { it.start() }
+        // Before MetricKit starts (below), so its copy of this hang is recognised.
+        unfinishedHang?.let { hang -> created.runWhenEnabled { runCatching { reportUnfinishedHang(hang) } } }
         // Reports from an earlier enabled run wait for an enabled point when this launch starts disabled.
         if (effective.enableCrashTracking) {
             created.runWhenEnabled {
@@ -239,6 +243,13 @@ object ScoutEngine {
 
     internal fun crashTimeSessionAttrs(rawTimestamp: String?): Map<String, Any> =
         core?.crashTimeSessionAttrs(rawTimestamp) ?: emptyMap()
+
+    internal fun flushNow() {
+        core?.forceFlush()
+    }
+
+    /** The screen the previous run was on when it ended (the one a crash report comes from). */
+    internal fun lastPersistedScreenName(): String? = core?.lastPersistedScreenName()
 
     private var currentScreenSpan: ScoutCore.ScoutSpan? = null
     private var currentScreenName: String? = null
@@ -424,7 +435,100 @@ object ScoutEngine {
         )
     }
 
-    /** A hang the in-process watchdog saw (Swift `AppHangWatchdog`). */
+    private val hangStore = IosKeyValueStore()
+    private val hangLock = platform.Foundation.NSLock()
+    private var pendingHang: PendingHang? = null
+
+    /**
+     * The watchdog saw the main thread hung for [elapsedMs], past its threshold. The hang is
+     * reported when it ends ([hangEnded]), with its whole length; saved until then so that a hang
+     * the app doesn't survive is reported on the next launch.
+     */
+    fun hangStarted(elapsedMs: Long, mainThreadStack: String, binaryImagesJson: String?) {
+        val c = core ?: return
+        c.addBreadcrumb("anr", "App not responding: ${elapsedMs}ms")
+        val now = epochMillis()
+        val hang = PendingHang(now - elapsedMs, now, mainThreadStack, binaryImagesJson?.takeIf { it.isNotEmpty() }, currentScreenName)
+        hangLock.lock()
+        try {
+            pendingHang = hang
+            hangStore.putStringDurable(PendingHang.STORE_KEY, hang.encode())
+        } finally {
+            hangLock.unlock()
+        }
+    }
+
+    /** The hang [hangStarted] reported has lasted [elapsedMs] so far. */
+    fun hangContinues(elapsedMs: Long) {
+        hangLock.lock()
+        try {
+            val hang = pendingHang ?: return
+            val seen = hang.copy(lastSeenMillis = maxOf(hang.lastSeenMillis, hang.startMillis + elapsedMs))
+            pendingHang = seen
+            hangStore.putString(PendingHang.STORE_KEY, seen.encode())
+        } finally {
+            hangLock.unlock()
+        }
+    }
+
+    /** The main thread answered again after a hang of [durationMs]: reports it. */
+    fun hangEnded(durationMs: Long) {
+        val hang: PendingHang
+        hangLock.lock()
+        try {
+            hang = pendingHang ?: return
+            pendingHang = null
+            hangStore.removeDurable(PendingHang.STORE_KEY)
+        } finally {
+            hangLock.unlock()
+        }
+        val ended = hang.copy(lastSeenMillis = hang.startMillis + maxOf(durationMs, hang.durationMs))
+        emitWatchdogHang(ended, recovered = true, sessionAttrs = emptyMap(), breadcrumbs = breadcrumbsJson())
+    }
+
+    private fun takePendingHang(): PendingHang? {
+        val hang = PendingHang.decode(hangStore.getString(PendingHang.STORE_KEY))
+        hangStore.removeDurable(PendingHang.STORE_KEY)
+        return hang
+    }
+
+    /** A hang the previous run didn't survive: reported in the session it happened in. */
+    private fun reportUnfinishedHang(hang: PendingHang) {
+        if (occurredWhileDisabled(hang.startMillis)) return
+        val sessionAttrs = core?.sessionAttrsAt(hang.startMillis) ?: emptyMap()
+        emitWatchdogHang(hang, recovered = false, sessionAttrs = sessionAttrs, breadcrumbs = previousBreadcrumbsJson())
+    }
+
+    private fun emitWatchdogHang(
+        hang: PendingHang,
+        recovered: Boolean,
+        sessionAttrs: Map<String, Any>,
+        breadcrumbs: String,
+    ) {
+        val c = core ?: return
+        val attrs = anrAttributes(hang.durationMs, hang.stack, "watchdog")
+        hang.binaryImagesJson?.let { attrs[ScoutAttributes.ANR_BINARY_IMAGES_JSON] = it }
+        // False when the app ended while hung: the duration runs to when it was last seen hung.
+        attrs["anr.recovered"] = recovered.toString()
+        attrs[ScoutAttributes.BREADCRUMBS] = breadcrumbs
+        hang.screenName?.let { attrs[ScoutAttributes.SCREEN_NAME] = it }
+        attrs.putAll(sessionAttrs)
+        val start = hang.startMillis * 1_000_000L
+        c.emit(
+            name = ScoutSpans.ANR,
+            attributes = attrs,
+            startNanos = start,
+            endNanos = start + hang.durationMs * 1_000_000L,
+            errorMessage = "Application Not Responding",
+        )
+        // So MetricKit's report of this hang, a launch or more later, isn't counted again.
+        c.flushAfterInProcessAnr(hang.startMillis, hang.durationMs)
+    }
+
+    /**
+     * A hang the in-process watchdog saw, reported at once with the time it had lasted so far.
+     * The watchdogs in this SDK use [hangStarted] and [hangEnded], which report its whole length.
+     */
     fun reportAnr(durationMs: Long, mainThreadStack: String) = reportAnr(durationMs, mainThreadStack, null)
 
     /**

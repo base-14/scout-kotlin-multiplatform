@@ -2,6 +2,7 @@ package io.base14.scout.ios
 
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.LongVar
 import kotlinx.cinterop.UByteVar
 import kotlinx.cinterop.UIntVar
 import kotlinx.cinterop.alloc
@@ -19,10 +20,15 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.put
 import platform.darwin.ARM_THREAD_STATE64
 import platform.darwin.KERN_SUCCESS
+import platform.darwin.TASK_DYLD_INFO
 import platform.darwin.arm_thread_state64_t
+import platform.darwin.integer_tVar
 import platform.darwin.mach_msg_type_number_tVar
+import platform.darwin.mach_task_self_
 import platform.darwin.mach_thread_self
 import platform.darwin.natural_tVar
+import platform.darwin.task_dyld_info
+import platform.darwin.task_info
 import platform.darwin.thread_get_state
 import platform.darwin.thread_resume
 import platform.darwin.thread_suspend
@@ -45,11 +51,16 @@ internal object IosThreadBacktrace {
     private const val MH_MAGIC = 0xfeedfaceu
     private const val MH_MAGIC_64 = 0xfeedfacfu
     private const val LC_UUID = 0x1bu
+    private const val LC_SEGMENT_64 = 0x19u
+    private const val LC_ID_DYLINKER = 0xfu
+
+    /** Offset of `dyldImageLoadAddress` in the 64-bit `dyld_all_image_infos`. */
+    private const val DYLD_IMAGE_LOAD_ADDRESS_OFFSET = 32L
 
     /**
      * Frame lines (`0x<addr> <symbol> + <offset>`, absolute addresses) and the images they fall
-     * in, as `anr.binary_images_json` (uuid, load address, path), so the stack can be symbolicated
-     * against the app's dSYMs.
+     * in, as `anr.binary_images_json` (uuid, load address, `__TEXT` size, path), so the stack can
+     * be symbolicated against the app's dSYMs.
      */
     class Backtrace(val frames: List<String>, val binaryImagesJson: String?)
 
@@ -117,27 +128,94 @@ internal object IosThreadBacktrace {
         }
     }
 
+    private class Image(val base: Long, val name: String, val uuid: String?, val size: Long?)
+
     private fun binaryImagesJson(addresses: List<ULong>): String? {
-        val images = LinkedHashMap<Long, Pair<String, String?>>()
+        val images = LinkedHashMap<Long, Image>()
+        val dyld by lazy { dyldImage() }
         memScoped {
             val info = alloc<Dl_info>()
             for (address in addresses) {
-                if (dladdr(address.toLong().toCPointer<ByteVar>(), info.ptr) == 0) continue
-                val base = info.dli_fbase?.rawValue?.toLong() ?: continue
-                if (base in images) continue
-                images[base] = Pair(info.dli_fname?.toKString() ?: "", imageUuid(base))
+                if (dladdr(address.toLong().toCPointer<ByteVar>(), info.ptr) != 0) {
+                    val base = info.dli_fbase?.rawValue?.toLong() ?: continue
+                    if (base in images) continue
+                    images[base] = Image(base, info.dli_fname?.toKString() ?: "", imageUuid(base), textSize(base))
+                } else {
+                    // dyld isn't in the image list dladdr reads, so the frames that start every
+                    // thread came without an image and were taken for the app's last function.
+                    val image = dyld ?: continue
+                    val size = image.size ?: continue
+                    if (address.toLong() - image.base in 0 until size) images.getOrPut(image.base) { image }
+                }
             }
         }
         if (images.isEmpty()) return null
         return buildJsonArray {
-            for ((base, image) in images) {
+            for (image in images.values) {
                 addJsonObject {
-                    image.second?.let { put("uuid", it) }
-                    put("load_address", "0x" + base.toULong().toString(16))
-                    put("name", image.first)
+                    image.uuid?.let { put("uuid", it) }
+                    put("load_address", "0x" + image.base.toULong().toString(16))
+                    // As KSCrash names it: the image's __TEXT size, so a frame past its end
+                    // isn't matched to it.
+                    image.size?.let { put("image_size", it) }
+                    put("name", image.name)
                 }
             }
         }.toString()
+    }
+
+    /** The dyld image, from the task's dyld info (`dyld_all_image_infos.dyldImageLoadAddress`). */
+    private fun dyldImage(): Image? =
+        runCatching {
+            memScoped {
+                val info = alloc<task_dyld_info>()
+                val count = alloc<mach_msg_type_number_tVar>()
+                count.value = (sizeOf<task_dyld_info>() / 4L).toUInt()
+                val kr = task_info(mach_task_self_, TASK_DYLD_INFO.toUInt(), info.ptr.reinterpret<integer_tVar>(), count.ptr)
+                if (kr != KERN_SUCCESS) return@memScoped null
+                val infos = info.all_image_info_addr.toLong()
+                // dyldImageLoadAddress is there from version 2 of the struct on.
+                if (infos == 0L || u32(infos) < 2u) return@memScoped null
+                val header = u64(infos + DYLD_IMAGE_LOAD_ADDRESS_OFFSET)
+                if (header == 0L) return@memScoped null
+                Image(header, dylinkerName(header) ?: "/usr/lib/dyld", imageUuid(header), textSize(header))
+            }
+        }.getOrNull()
+
+    /** Size of the `__TEXT` segment of the image whose header is at [header]. */
+    private fun textSize(header: Long): Long? =
+        loadCommands(header) { cursor ->
+            if (u32(cursor) == LC_SEGMENT_64 && segmentName(cursor + 8) == "__TEXT") u64(cursor + 32) else null
+        }
+
+    /** The path a dyld image gives itself (`LC_ID_DYLINKER`). */
+    private fun dylinkerName(header: Long): String? =
+        loadCommands(header) { cursor ->
+            if (u32(cursor) == LC_ID_DYLINKER) {
+                (cursor + u32(cursor + 8).toLong()).toCPointer<ByteVar>()?.toKString()
+            } else {
+                null
+            }
+        }
+
+    private fun segmentName(address: Long): String =
+        (0 until 16).map { u8(address + it).toInt() }.takeWhile { it != 0 }.map { it.toChar() }.joinToString("")
+
+    /** The first non-null [match] over the load commands of the 64-bit image at [header]. */
+    private fun <T> loadCommands(
+        header: Long,
+        match: (cursor: Long) -> T?,
+    ): T? {
+        if (u32(header) != MH_MAGIC_64) return null
+        val commandCount = u32(header + 16).toInt()
+        var cursor = header + 32
+        repeat(commandCount) {
+            match(cursor)?.let { return it }
+            val size = u32(cursor + 4).toLong()
+            if (size <= 0L) return null
+            cursor += size
+        }
+        return null
     }
 
     /** LC_UUID of the loaded Mach-O image whose header is at [header], dashed and uppercase. */
@@ -166,4 +244,6 @@ internal object IosThreadBacktrace {
     private fun u32(address: Long): UInt = address.toCPointer<UIntVar>()!!.pointed.value
 
     private fun u8(address: Long): UByte = address.toCPointer<UByteVar>()!!.pointed.value
+
+    private fun u64(address: Long): Long = address.toCPointer<LongVar>()!!.pointed.value
 }

@@ -2,9 +2,10 @@ import Foundation
 import Scout
 
 /// Main-thread hang / ANR watchdog. A background queue posts a heartbeat onto the main queue
-/// every `pollInterval`; if the main thread doesn't service it within `threshold`, the hang is
-/// reported once (SIGKILL may arrive before recovery, so we fire at threshold-cross, not on
-/// recovery), with the hung main thread's stack. Adapted from the scout-flutter iOS `AppHangWatchdog`.
+/// every `pollInterval`; if the main thread doesn't service it within `threshold`, the hung main
+/// thread's stack is taken then and the hang is reported when the main thread answers again, with
+/// its whole length. The engine saves it meanwhile, so a hang the app doesn't survive (SIGKILL can
+/// come first) is reported on the next launch. Adapted from the scout-flutter iOS `AppHangWatchdog`.
 final class AppHangWatchdog {
     static let shared = AppHangWatchdog()
 
@@ -14,6 +15,7 @@ final class AppHangWatchdog {
     private var pollIntervalMs: Double = 1000
     private var lastHeartbeatNs: UInt64 = 0
     private var inHang = false
+    private var hangStartNs: UInt64 = 0
     private var mainThreadPort: thread_t = thread_t(MACH_PORT_NULL)
 
     /// Call on the main thread (Scout.start runs at launch): captures the main thread's mach
@@ -37,19 +39,25 @@ final class AppHangWatchdog {
             }
             Thread.sleep(forTimeInterval: pollIntervalMs / 1000.0)
             let nowNs = DispatchTime.now().uptimeNanoseconds
-            let elapsedMs = Double(nowNs &- lastHeartbeatNs) / 1_000_000.0
+            let heartbeatNs = lastHeartbeatNs
+            let elapsedMs = Double(nowNs &- heartbeatNs) / 1_000_000.0
             if elapsedMs >= thresholdMs {
                 if !inHang {
                     inHang = true
+                    hangStartNs = heartbeatNs
                     let backtrace = ScoutThreadBacktrace.capture(mainThreadPort)
-                    ScoutEngine.shared.reportAnr(
-                        durationMs: Int64(elapsedMs),
+                    ScoutEngine.shared.hangStarted(
+                        elapsedMs: Int64(elapsedMs),
                         mainThreadStack: backtrace.frames.joined(separator: "\n"),
                         binaryImagesJson: backtrace.binaryImagesJson
                     )
+                } else {
+                    ScoutEngine.shared.hangContinues(elapsedMs: Int64(elapsedMs))
                 }
-            } else {
+            } else if inHang {
                 inHang = false
+                // The heartbeats queued during the hang ran as soon as it ended.
+                ScoutEngine.shared.hangEnded(durationMs: Int64(Double(heartbeatNs &- hangStartNs) / 1_000_000.0))
             }
         }
     }

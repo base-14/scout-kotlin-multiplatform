@@ -14,6 +14,7 @@ import platform.UIKit.UIApplication
 import platform.UIKit.UIApplicationDidBecomeActiveNotification
 import platform.UIKit.UIApplicationDidEnterBackgroundNotification
 import platform.UIKit.UIApplicationState
+import platform.UIKit.UIApplicationWillEnterForegroundNotification
 import platform.UIKit.UIApplicationWillResignActiveNotification
 import platform.UIKit.UIApplicationWillTerminateNotification
 
@@ -27,11 +28,21 @@ internal class IosInstrumentation(
     fun start() {
         if (core.config.enableStartupTracking) {
             emitStartup()
+            observeWarmStarts()
         }
         if (core.config.enableAnrTracking) {
-            anrWatchdog = IosAnrWatchdog(core.config.anrThresholdMs) { durationMs, backtrace ->
-                ScoutEngine.reportAnr(durationMs, backtrace.frames.joinToString("\n"), backtrace.binaryImagesJson)
-            }.also { it.start() }
+            anrWatchdog =
+                IosAnrWatchdog(
+                    core.config.anrThresholdMs,
+                    object : IosAnrWatchdog.Listener {
+                        override fun started(elapsedMs: Long, backtrace: IosThreadBacktrace.Backtrace) =
+                            ScoutEngine.hangStarted(elapsedMs, backtrace.frames.joinToString("\n"), backtrace.binaryImagesJson)
+
+                        override fun continues(elapsedMs: Long) = ScoutEngine.hangContinues(elapsedMs)
+
+                        override fun ended(durationMs: Long) = ScoutEngine.hangEnded(durationMs)
+                    },
+                ).also { it.start() }
         }
         if (core.config.enableTapTracking) {
             IosTapTracking.install()
@@ -88,14 +99,53 @@ internal class IosInstrumentation(
     }
 
     private fun emitStartup() {
-        val durMs = (epochNanos() - processStartNanos) / 1_000_000L
+        val end = epochNanos()
+        val durMs = (end - processStartNanos) / 1_000_000L
         core.addBreadcrumb("startup", "cold ${durMs}ms")
         core.emit(
             name = ScoutSpans.APP_STARTUP,
+            attributes = startupAttributes("cold", durMs),
             startNanos = processStartNanos,
-            endNanos = epochNanos(),
+            endNanos = end,
         )
     }
+
+    /**
+     * A warm start: from the app heading back to the foreground until it is active again, as
+     * scout-react measures it. Only after it was in the background: a scene-based app also enters
+     * the foreground while it launches, and coming back from the app switcher isn't a start.
+     */
+    private fun observeWarmStarts() {
+        val center = NSNotificationCenter.defaultCenter
+        val queue = NSOperationQueue.mainQueue
+        center.addObserverForName(UIApplicationDidEnterBackgroundNotification, null, queue) { _ ->
+            wasInBackground = true
+        }
+        center.addObserverForName(UIApplicationWillEnterForegroundNotification, null, queue) { _ ->
+            if (wasInBackground) enteringForegroundNanos = epochNanos()
+            wasInBackground = false
+        }
+        center.addObserverForName(UIApplicationDidBecomeActiveNotification, null, queue) { _ ->
+            val start = enteringForegroundNanos ?: return@addObserverForName
+            enteringForegroundNanos = null
+            val end = epochNanos()
+            core.emit(
+                name = ScoutSpans.APP_STARTUP,
+                attributes = startupAttributes("warm", (end - start) / 1_000_000L),
+                startNanos = start,
+                endNanos = end,
+            )
+        }
+    }
+
+    private var enteringForegroundNanos: Long? = null
+    private var wasInBackground = false
+
+    private fun startupAttributes(type: String, durationMs: Long): Map<String, Any> =
+        mapOf(
+            ScoutAttributes.APP_STARTUP_TYPE to type,
+            ScoutAttributes.APP_STARTUP_DURATION to (durationMs / 1000.0).toString(),
+        )
 
     private fun emitLifecycle(state: String) {
         val previous = lastState
