@@ -7,8 +7,6 @@ import io.base14.scout.android.internal.secondsString
 import io.base14.scout.core.ScoutCore
 import io.base14.scout.core.semantics.ScoutAttributes
 import io.base14.scout.core.semantics.ScoutSpans
-import org.json.JSONArray
-import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal class AnrInstrumentation(private val core: ScoutCore) {
@@ -50,10 +48,11 @@ internal class AnrInstrumentation(private val core: ScoutCore) {
 
     private fun report(blockedMs: Long) {
         if (!core.isEnabled || crashing()) return
-        val mainThread = Looper.getMainLooper().thread
-        val allStacks = runCatching { Thread.getAllStackTraces() }.getOrDefault(emptyMap())
-        val mainStack = (allStacks[mainThread] ?: mainThread.stackTrace).joinToString("\n") { it.toString() }
-        // Checked again after the (slow) stack capture: the crash may have started meanwhile.
+        // Suspends only the main thread to read its stack. Reading every thread's stack makes ART
+        // suspend them all, and ART aborts the process if one fails to suspend in time. The OS's
+        // ANR record has the full dump. No anr.thread_count: it would not be the process's count.
+        val stack = AnrStackCapture.capture(Looper.getMainLooper().thread)
+        // Checked again after the stack capture: the crash may have started meanwhile.
         if (crashing()) return
         val reportedAt = System.currentTimeMillis()
         core.addBreadcrumb("anr", "App not responding: ${blockedMs}ms")
@@ -64,9 +63,8 @@ internal class AnrInstrumentation(private val core: ScoutCore) {
                 ScoutAttributes.ANR_DURATION to secondsString(blockedMs),
                 ScoutAttributes.ANR_THRESHOLD to secondsString(thresholdMs),
                 ScoutAttributes.SCREEN_NAME to (CurrentScreen.name ?: core.lastPersistedScreenName() ?: ""),
-                ScoutAttributes.ANR_MAIN_THREAD_STACK to mainStack,
-                ScoutAttributes.ANR_THREADS_JSON to threadsJson(allStacks),
-                ScoutAttributes.ANR_THREAD_COUNT to allStacks.size,
+                ScoutAttributes.ANR_MAIN_THREAD_STACK to stack.mainStack,
+                ScoutAttributes.ANR_THREADS_JSON to stack.threadsJson,
                 ScoutAttributes.BREADCRUMBS to core.breadcrumbs.toJson(),
                 ScoutAttributes.CRASH_TYPE to "anr",
                 ScoutAttributes.ERROR_MESSAGE to message,
@@ -80,32 +78,4 @@ internal class AnrInstrumentation(private val core: ScoutCore) {
 
     /** A JVM or native crash is being handled: the main thread is stopped in it, not hung. */
     private fun crashing() = CrashInstrumentation.crashing || NativeCrashHandler.handlingCrash()
-
-    private fun threadsJson(stacks: Map<Thread, Array<StackTraceElement>>): String {
-        val arr = JSONArray()
-        var totalBytes = 0
-        for ((thread, frames) in stacks) {
-            val obj = JSONObject()
-            obj.put("name", thread.name)
-            obj.put("state", thread.state.name)
-            obj.put("priority", thread.priority)
-            obj.put("daemon", thread.isDaemon)
-            val frameArr = JSONArray()
-            for ((i, frame) in frames.withIndex()) {
-                if (i >= MAX_FRAMES_PER_THREAD) break
-                frameArr.put(frame.toString())
-            }
-            obj.put("frames", frameArr)
-            val rendered = obj.toString()
-            if (totalBytes + rendered.length > MAX_THREADS_JSON_BYTES) break
-            arr.put(obj)
-            totalBytes += rendered.length
-        }
-        return arr.toString()
-    }
-
-    private companion object {
-        const val MAX_FRAMES_PER_THREAD = 64
-        const val MAX_THREADS_JSON_BYTES = 32_000
-    }
 }
