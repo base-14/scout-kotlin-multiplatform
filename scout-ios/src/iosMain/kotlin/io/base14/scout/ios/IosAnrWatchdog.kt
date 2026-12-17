@@ -32,11 +32,16 @@ internal class IosAnrWatchdog(
     }
 
     private val running = AtomicInt(0)
+    private val paused = AtomicInt(0)
     private val lastHeartbeatMs = AtomicLong(0)
     private val inHang = AtomicInt(0)
     private val pollIntervalMs: Long = maxOf(200L, thresholdMs / 5)
     private var mainThreadPort: platform.darwin.thread_t = 0u
     private var hangStartMs: Long = 0
+
+    /** After a sleep that overran: when this thread ran again, and until when to hold off. */
+    private var stalledAtMs: Long = 0
+    private var graceUntilMs: Long = 0
 
     private fun nowMs(): Long = (NSProcessInfo.processInfo.systemUptime * 1000.0).toLong()
 
@@ -49,18 +54,56 @@ internal class IosAnrWatchdog(
         }
     }
 
+    private companion object {
+        /** How much later than asked a sleep may end before this thread counts as stalled. */
+        const val OVERSHOOT_SLACK_MS = 1_000L
+    }
+
     fun stop() {
         running.value = 0
     }
 
+    /**
+     * Stops checking while the app is in the background (call on did-enter-background): iOS
+     * suspends it there, and the time it spends suspended is no hang.
+     */
+    fun pause() {
+        paused.value = 1
+    }
+
+    /** Checks again from now (call on will-enter-foreground). */
+    fun resume() {
+        lastHeartbeatMs.value = nowMs()
+        graceUntilMs = 0
+        paused.value = 0
+    }
+
     private fun loop() {
         while (running.value == 1) {
+            if (paused.value == 1) {
+                // Paused on the main thread, so a hang this watchdog saw has ended.
+                if (inHang.compareAndSet(1, 0)) listener.ended(lastHeartbeatMs.value - hangStartMs)
+                usleep((pollIntervalMs * 1000).toUInt())
+                continue
+            }
             dispatch_async(dispatch_get_main_queue()) {
                 lastHeartbeatMs.value = nowMs()
             }
+            val sleptFrom = nowMs()
             usleep((pollIntervalMs * 1000).toUInt())
+            val now = nowMs()
+            if (now - sleptFrom > pollIntervalMs * 2 + OVERSHOOT_SLACK_MS) {
+                // This thread didn't run either (the process was suspended or stopped, or the CPU
+                // starved it), so the main thread may simply not have had a turn: give it one
+                // threshold's time to answer before judging.
+                stalledAtMs = now
+                graceUntilMs = now + thresholdMs
+            }
             val heartbeat = lastHeartbeatMs.value
-            val elapsedMs = nowMs() - heartbeat
+            // Still waiting for the main thread's first answer since the stall. If it doesn't
+            // answer within the grace period, the raw time since its last answer is judged.
+            if (now < graceUntilMs && heartbeat < stalledAtMs) continue
+            val elapsedMs = now - heartbeat
             if (elapsedMs >= thresholdMs) {
                 if (inHang.compareAndSet(0, 1)) {
                     hangStartMs = heartbeat

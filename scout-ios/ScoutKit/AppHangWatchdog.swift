@@ -1,21 +1,31 @@
 import Foundation
 import Scout
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Main-thread hang / ANR watchdog. A background queue posts a heartbeat onto the main queue
 /// every `pollInterval`; if the main thread doesn't service it within `threshold`, the hung main
 /// thread's stack is taken then and the hang is reported when the main thread answers again, with
 /// its whole length. The engine saves it meanwhile, so a hang the app doesn't survive (SIGKILL can
-/// come first) is reported on the next launch. Adapted from the scout-flutter iOS `AppHangWatchdog`.
+/// come first) is reported on the next launch. Paused while the app is in the background, where
+/// iOS suspends it. Adapted from the scout-flutter iOS `AppHangWatchdog`.
 final class AppHangWatchdog {
     static let shared = AppHangWatchdog()
 
     private let queue = DispatchQueue(label: "io.base14.scout.hang", qos: .userInitiated)
     private var running = false
+    private var paused = false
     private var thresholdMs: Double = 5000
     private var pollIntervalMs: Double = 1000
     private var lastHeartbeatNs: UInt64 = 0
     private var inHang = false
     private var hangStartNs: UInt64 = 0
+    /// After a sleep that overran: when this thread ran again, and until when to hold off.
+    private var stalledAtNs: UInt64 = 0
+    private var graceUntilNs: UInt64 = 0
+    /// How much later than asked a sleep may end before this thread counts as stalled.
+    private static let overshootSlackMs: Double = 1000
     private var mainThreadPort: thread_t = thread_t(MACH_PORT_NULL)
 
     /// Call on the main thread (Scout.start runs at launch): captures the main thread's mach
@@ -27,19 +37,56 @@ final class AppHangWatchdog {
         self.pollIntervalMs = max(200, thresholdMs / 5)
         mainThreadPort = ScoutThreadBacktrace.currentPort()
         lastHeartbeatNs = DispatchTime.now().uptimeNanoseconds
+        observeBackground()
         queue.async { [weak self] in self?.loop() }
     }
 
     func stop() { running = false }
 
+    /// The time the app spends suspended in the background is no hang.
+    private func observeBackground() {
+        #if canImport(UIKit)
+        let center = NotificationCenter.default
+        center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.paused = true
+        }
+        center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.lastHeartbeatNs = DispatchTime.now().uptimeNanoseconds
+            self.graceUntilNs = 0
+            self.paused = false
+        }
+        #endif
+    }
+
     private func loop() {
         while running {
+            if paused {
+                // Paused on the main thread, so a hang this watchdog saw has ended.
+                if inHang {
+                    inHang = false
+                    ScoutEngine.shared.hangEnded(durationMs: Int64(Double(lastHeartbeatNs &- hangStartNs) / 1_000_000.0))
+                }
+                Thread.sleep(forTimeInterval: pollIntervalMs / 1000.0)
+                continue
+            }
             DispatchQueue.main.async { [weak self] in
                 self?.lastHeartbeatNs = DispatchTime.now().uptimeNanoseconds
             }
+            let sleptFromNs = DispatchTime.now().uptimeNanoseconds
             Thread.sleep(forTimeInterval: pollIntervalMs / 1000.0)
             let nowNs = DispatchTime.now().uptimeNanoseconds
+            if Double(nowNs &- sleptFromNs) / 1_000_000.0 > pollIntervalMs * 2 + Self.overshootSlackMs {
+                // This thread didn't run either (the process was suspended or stopped, or the CPU
+                // starved it), so the main thread may simply not have had a turn: give it one
+                // threshold's time to answer before judging.
+                stalledAtNs = nowNs
+                graceUntilNs = nowNs &+ UInt64(thresholdMs * 1_000_000)
+            }
             let heartbeatNs = lastHeartbeatNs
+            // Still waiting for the main thread's first answer since the stall. If it doesn't
+            // answer within the grace period, the raw time since its last answer is judged.
+            if nowNs < graceUntilNs && heartbeatNs < stalledAtNs { continue }
             let elapsedMs = Double(nowNs &- heartbeatNs) / 1_000_000.0
             if elapsedMs >= thresholdMs {
                 if !inHang {

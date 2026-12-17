@@ -9,6 +9,7 @@ import io.base14.scout.core.semantics.ScoutAttributes
 import io.base14.scout.core.semantics.ScoutSpans
 import platform.Foundation.NSNotificationCenter
 import platform.Foundation.NSOperationQueue
+import platform.Foundation.NSProcessInfo
 import platform.Foundation.NSThread
 import platform.UIKit.UIApplication
 import platform.UIKit.UIApplicationDidBecomeActiveNotification
@@ -42,7 +43,13 @@ internal class IosInstrumentation(
 
                         override fun ended(durationMs: Long) = ScoutEngine.hangEnded(durationMs)
                     },
-                ).also { it.start() }
+                ).also { watchdog ->
+                    watchdog.start()
+                    val center = NSNotificationCenter.defaultCenter
+                    val queue = NSOperationQueue.mainQueue
+                    center.addObserverForName(UIApplicationDidEnterBackgroundNotification, null, queue) { _ -> watchdog.pause() }
+                    center.addObserverForName(UIApplicationWillEnterForegroundNotification, null, queue) { _ -> watchdog.resume() }
+                }
         }
         if (core.config.enableTapTracking) {
             IosTapTracking.install()
@@ -98,16 +105,58 @@ internal class IosInstrumentation(
         }
     }
 
+    /**
+     * The cold start: from when the process started (the kernel's record of it, so time before
+     * the SDK ran counts) until the app first becomes active. A launch that can't be timed that
+     * way still gets its `app_startup`, as before, but no type or duration, so it stays out of the
+     * cold start figures: iOS prewarmed the process, or the app first became active more than
+     * [MAX_COLD_START_MS] after it started (it launched into the background, or the SDK started
+     * late). Scene-based apps report `.background` until their scene connects, so the
+     * application state at SDK start can't tell a background launch.
+     */
     private fun emitStartup() {
-        val end = epochNanos()
-        val durMs = (end - processStartNanos) / 1_000_000L
+        val sdkStartedNanos = epochNanos()
+        if (NSProcessInfo.processInfo.environment["ActivePrewarm"] == "1") {
+            emitUntimedStartup(sdkStartedNanos)
+            return
+        }
+        val start = processStartEpochNanos() ?: processStartNanos
+        val center = NSNotificationCenter.defaultCenter
+        var observer: platform.darwin.NSObjectProtocol? = null
+        observer =
+            center.addObserverForName(UIApplicationDidBecomeActiveNotification, null, NSOperationQueue.mainQueue) { _ ->
+                observer?.let { center.removeObserver(it) }
+                observer = null
+                val end = epochNanos()
+                val durMs = (end - start) / 1_000_000L
+                if (durMs !in 0..MAX_COLD_START_MS) {
+                    emitUntimedStartup(sdkStartedNanos)
+                    return@addObserverForName
+                }
+                core.addBreadcrumb("startup", "cold ${durMs}ms")
+                core.emit(
+                    name = ScoutSpans.APP_STARTUP,
+                    attributes = startupAttributes("cold", durMs),
+                    startNanos = start,
+                    endNanos = end,
+                )
+            }
+    }
+
+    /** `app_startup` as releases before cold/warm types sent it: up to SDK start, no type. */
+    private fun emitUntimedStartup(sdkStartedNanos: Long) {
+        val durMs = (sdkStartedNanos - processStartNanos) / 1_000_000L
         core.addBreadcrumb("startup", "cold ${durMs}ms")
         core.emit(
             name = ScoutSpans.APP_STARTUP,
-            attributes = startupAttributes("cold", durMs),
             startNanos = processStartNanos,
-            endNanos = end,
+            endNanos = sdkStartedNanos,
         )
+    }
+
+    private companion object {
+        /** A launch that takes longer than this to become active wasn't a user-visible cold start. */
+        const val MAX_COLD_START_MS = 30_000L
     }
 
     /**
@@ -120,6 +169,7 @@ internal class IosInstrumentation(
         val queue = NSOperationQueue.mainQueue
         center.addObserverForName(UIApplicationDidEnterBackgroundNotification, null, queue) { _ ->
             wasInBackground = true
+            enteringForegroundNanos = null
         }
         center.addObserverForName(UIApplicationWillEnterForegroundNotification, null, queue) { _ ->
             if (wasInBackground) enteringForegroundNanos = epochNanos()
@@ -129,12 +179,17 @@ internal class IosInstrumentation(
             val start = enteringForegroundNanos ?: return@addObserverForName
             enteringForegroundNanos = null
             val end = epochNanos()
-            core.emit(
-                name = ScoutSpans.APP_STARTUP,
-                attributes = startupAttributes("warm", (end - start) / 1_000_000L),
-                startNanos = start,
-                endNanos = end,
-            )
+            // Emitted once every observer of this notification has run, so after the session
+            // manager's onForeground: a session that timed out in the background is replaced
+            // first, and the warm start belongs to the new one.
+            queue.addOperationWithBlock {
+                core.emit(
+                    name = ScoutSpans.APP_STARTUP,
+                    attributes = startupAttributes("warm", (end - start) / 1_000_000L),
+                    startNanos = start,
+                    endNanos = end,
+                )
+            }
         }
     }
 

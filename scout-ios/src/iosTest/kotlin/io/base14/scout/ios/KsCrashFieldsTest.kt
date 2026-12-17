@@ -127,6 +127,64 @@ class KsCrashFieldsTest {
     }
 
     @Test
+    fun perOccurrenceValuesAreTakenOutOfTheReason() {
+        val error =
+            """
+            {"mach": {"exception_name": "EXC_CRASH"}, "signal": {"name": "SIGABRT", "signal": 6},
+             "reason": "*** -[__NSArrayM objectAtIndex:]: index 5 beyond bounds [0 .. 2] for <NSArray 0x600000c0d2a0>",
+             "type": "nsexception", "nsexception": {"name": "NSRangeException"}}
+            """
+        val parsed = IosCrashReporter.parseReport(report(error))!!
+        assertEquals(
+            "NSRangeException: *** -[__NSArrayM objectAtIndex:]: index … beyond bounds [… .. …] for <NSArray 0x…>",
+            parsed["crash_reason"],
+        )
+        // The raw text stays for the detail view.
+        assertEquals(
+            "*** -[__NSArrayM objectAtIndex:]: index 5 beyond bounds [0 .. 2] for <NSArray 0x600000c0d2a0>",
+            parsed["crash_exception_reason"],
+        )
+    }
+
+    @Test
+    fun swiftMessageKeepsItsLocation() {
+        assertEquals(
+            "App/Cart.swift:88: Fatal error: Unexpected count … for order …",
+            KsCrashFields.normaliseSwiftMessage("App/Cart.swift:88: Fatal error: Unexpected count 12 for order 8F2C1A3E-0B1D-4E5F-9A7B-112233445566"),
+        )
+        assertEquals("Fatal error: no location 0x…", KsCrashFields.normaliseSwiftMessage("Fatal error: no location 0xdeadbeef"))
+        // Short hex and digits inside words are kept.
+        assertEquals("UTF8 0x1f", KsCrashFields.normalise("UTF8 0x1f"))
+    }
+
+    @Test
+    fun appCrashSiblingIsWhatEarlierReleasesSent() {
+        val swift = IosCrashReporter.parseReport(report(swiftTrap, swiftImages))!!
+        val swiftSibling = IosCrashReporter.legacySibling(mapped(swift), swift)
+        assertEquals("EXC_BREAKPOINT", swiftSibling["crash.reason"])
+        assertEquals("EXC_BREAKPOINT", swiftSibling["error.message"])
+        assertEquals("EXC_BREAKPOINT", swiftSibling["error.type"])
+        assertEquals("KERN_INVALID_ADDRESS", swiftSibling["crash.mach_code_name"])
+        assertNull(swiftSibling["crash.info_message"])
+
+        val nsError =
+            """
+            {"mach": {"exception_name": "EXC_CRASH"}, "signal": {"name": "SIGABRT", "signal": 6},
+             "reason": "boom", "type": "nsexception", "nsexception": {"name": "NSGenericException"}}
+            """
+        val ns = IosCrashReporter.parseReport(report(nsError))!!
+        val nsSibling = IosCrashReporter.legacySibling(mapped(ns), ns)
+        assertEquals("EXC_CRASH", nsSibling["crash.reason"])
+        assertEquals("EXC_CRASH", nsSibling["error.type"])
+        assertNull(nsSibling["crash.exception_reason"])
+        assertNull(nsSibling["crash.mach_code_name"])
+    }
+
+    /** The parsed report under its exported keys, as drainPending maps it. */
+    private fun mapped(parsed: Map<String, String>): Map<String, String> =
+        parsed.filterKeys { it.startsWith("crash_") }.mapKeys { "crash." + it.key.removePrefix("crash_") }
+
+    @Test
     fun machCodeNames() {
         assertEquals("KERN_PROTECTION_FAILURE", KsCrashFields.machCodeName("EXC_BAD_ACCESS", "2", "KERN_PROTECTION_FAILURE", "arm64"))
         assertEquals("EXC_ARM_BREAKPOINT", KsCrashFields.machCodeName("EXC_BREAKPOINT", "1", "KERN_INVALID_ADDRESS", "arm64e"))
