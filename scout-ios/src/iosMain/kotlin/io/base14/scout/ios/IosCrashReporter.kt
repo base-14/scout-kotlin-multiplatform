@@ -18,7 +18,6 @@ import kotlinx.cinterop.BetaInteropApi
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -56,6 +55,7 @@ internal object IosCrashReporter {
         val store = KSCrashReportStore.defaultStoreWithError(null) ?: return
         val ids = store.reportIDs
         if (ids.isEmpty()) return
+        var reported = 0
         for (id in ids) {
             val reportId = (id as? platform.Foundation.NSNumber)?.longLongValue ?: continue
             val dict = store.reportForID(reportId)?.value ?: continue
@@ -65,22 +65,26 @@ internal object IosCrashReporter {
             if (ScoutEngine.crashReportOccurredWhileDisabled(parsed["crash_timestamp"])) continue
             val attrs = LinkedHashMap<String, String>()
             for ((key, value) in parsed) {
+                if (key == LEGACY_REASON || key == LEGACY_MACH_CODE_NAME) continue
                 val mapped = if (key.startsWith("crash_")) "crash." + key.removePrefix("crash_") else key
                 attrs[mapped] = value
             }
-            attrs.getOrPut("error.message") { attrs["crash.reason"] ?: "native crash" }
-            attrs.getOrPut("error.type") {
-                attrs["crash.mach_exception"] ?: attrs["crash.signal"] ?: attrs["crash.type"] ?: "crash"
-            }
             // The app_crash sibling exactly as earlier releases sent it, for their filters and
             // dashboards; the RUM UI counts the native_crash only.
-            val sibling = LinkedHashMap(attrs)
+            val sibling = legacySibling(attrs, parsed)
+            attrs.getOrPut("error.message") { attrs["crash.reason"] ?: "native crash" }
+            attrs.getOrPut("error.type") {
+                attrs["crash.nsexception_name"] ?: attrs["crash.mach_exception"] ?: attrs["crash.signal"] ?: attrs["crash.type"] ?: "crash"
+            }
             // The error.* fields of the sibling also ride on native_crash.
             attrs[ScoutAttributes.ERROR_ID] = randomUuidString()
             attrs[ScoutAttributes.ERROR_HANDLED] = "false"
             attrs[ScoutAttributes.ERROR_HANDLING] = "unhandled"
             attrs[ScoutAttributes.ERROR_SOURCE_TYPE] = "ios"
+            // Where the crash happened, under the key the crash rollups read (as Android sends it).
+            ScoutEngine.lastPersistedScreenName()?.let { attrs[ScoutAttributes.CRASH_LAST_SCREEN] = it }
             ScoutEngine.reportNativeCrash(attrs, ScoutEngine.crashTimeSessionAttrs(parsed["crash_timestamp"]), null)
+            reported++
             if (ScoutEngine.emitsAppCrashSibling()) {
                 sibling[ScoutAttributes.CRASH_LEGACY_SIBLING] = "true"
                 ScoutEngine.emitAppCrashSibling(sibling)
@@ -95,7 +99,34 @@ internal object IosCrashReporter {
             }
         }
         store.deleteAllReports()
+        // The reports are gone from KSCrash's store now: send them at once rather than at the next
+        // export (30 s by default), which a relaunched app that dies again soon never reaches.
+        if (reported > 0) ScoutEngine.flushNow()
     }
+
+    /**
+     * The `app_crash` sibling's attributes as releases before readable crash titles sent them:
+     * their reason precedence (Mach exception first), error.type chain and KSCrash's own Mach code
+     * name, without the attributes added since.
+     */
+    internal fun legacySibling(
+        attrs: Map<String, String>,
+        parsed: Map<String, String>,
+    ): LinkedHashMap<String, String> {
+        val sibling = LinkedHashMap(attrs)
+        sibling.remove("crash.info_message")
+        sibling.remove("crash.exception_reason")
+        val reason = parsed[LEGACY_REASON] ?: "Unknown"
+        sibling["crash.reason"] = reason
+        val codeName = parsed[LEGACY_MACH_CODE_NAME]
+        if (codeName != null) sibling["crash.mach_code_name"] = codeName else sibling.remove("crash.mach_code_name")
+        sibling["error.message"] = reason
+        sibling["error.type"] = sibling["crash.mach_exception"] ?: sibling["crash.signal"] ?: sibling["crash.type"] ?: "crash"
+        return sibling
+    }
+
+    private const val LEGACY_REASON = "legacy_reason"
+    private const val LEGACY_MACH_CODE_NAME = "legacy_mach_code_name"
 
     private fun nsDictToJson(dict: Any): JsonObject? {
         val data = NSJSONSerialization.dataWithJSONObject(dict, 0u, null) ?: return null
@@ -114,7 +145,7 @@ internal object IosCrashReporter {
         source?.prim(field)?.let { this[key] = it }
     }
 
-    private fun parseReport(report: JsonObject): Map<String, String>? {
+    internal fun parseReport(report: JsonObject): Map<String, String>? {
         val out = LinkedHashMap<String, String>()
 
         report.obj("report")?.let { info ->
@@ -171,31 +202,46 @@ internal object IosCrashReporter {
         out.put("crash_diagnosis", crash, "diagnosis")
 
         error?.obj("mach")?.let { mach ->
-            mach.prim("exception_name")?.let {
-                out["crash_mach_exception"] = it
-                out.getOrPut("crash_reason") { it }
-            }
+            mach.prim("exception_name")?.let { out["crash_mach_exception"] = it }
             out.put("crash_mach_code", mach, "code")
-            out.put("crash_mach_code_name", mach, "code_name")
+            KsCrashFields.machCodeName(
+                mach.prim("exception_name"),
+                mach.prim("code"),
+                mach.prim("code_name"),
+                out["crash_cpu_arch"],
+            )?.let { out["crash_mach_code_name"] = it }
+            mach.prim("code_name")?.let { out[LEGACY_MACH_CODE_NAME] = it }
             out.put("crash_mach_subcode", mach, "subcode")
         }
         error?.obj("signal")?.let { signal ->
-            signal.prim("name")?.let {
-                out["crash_signal"] = it
-                out.getOrPut("crash_reason") { it }
-            }
+            signal.prim("name")?.let { out["crash_signal"] = it }
             out.put("crash_signal_code", signal, "code")
             out.put("crash_signal_code_name", signal, "code_name")
             out.put("crash_signal_number", signal, "signal")
         }
-        error?.obj("nsexception")?.let { nsex ->
-            out.put("crash_nsexception_name", nsex, "name")
-            nsex.prim("reason")?.let { out.getOrPut("crash_reason") { it } }
-        }
+        error?.obj("nsexception")?.let { nsex -> out.put("crash_nsexception_name", nsex, "name") }
         out.put("crash_fault_address", error, "address")
         out.put("crash_crashing_thread_index", crash, "crashed_thread")
-        error?.prim("reason")?.let { out.getOrPut("crash_reason") { it } }
-        out.getOrPut("crash_reason") { "Unknown" }
+        // Raw texts, as the app wrote them; crash_reason is their normalised form.
+        val infoMessage = KsCrashFields.crashInfoMessage(report.arr("binary_images"))
+        infoMessage?.let { out["crash_info_message"] = it }
+        val exceptionReason = error?.prim("reason") ?: error?.obj("nsexception")?.prim("reason")
+        exceptionReason?.let { out["crash_exception_reason"] = it }
+        out["crash_reason"] =
+            KsCrashFields.reason(
+                exceptionName = error?.obj("nsexception")?.prim("name") ?: error?.obj("cpp_exception")?.prim("name"),
+                exceptionReason = exceptionReason,
+                infoMessage = infoMessage,
+                machException = out["crash_mach_exception"],
+                signal = out["crash_signal"],
+            )
+        out[LEGACY_REASON] =
+            KsCrashFields.legacyReason(
+                out["crash_mach_exception"],
+                out["crash_signal"],
+                error?.obj("nsexception")?.prim("reason"),
+                error?.prim("reason"),
+            )
 
         crash?.arr("threads")?.let { threads ->
             out["crash_thread_count"] = threads.size.toString()

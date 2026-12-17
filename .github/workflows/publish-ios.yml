@@ -47,6 +47,9 @@ jobs:
           echo "RELEASE_VERSION=${{ inputs.version }}" >> "$GITHUB_ENV"
           echo "RELEASE_TAG=ios-${{ inputs.version }}" >> "$GITHUB_ENV"
 
+      - name: iOS unit tests (simulator)
+        run: ./gradlew :scout-ios:iosSimulatorArm64Test -Pscout.enableIos=true
+
       - name: Build xcframework (pins scout-core)
         run: ./gradlew :scout-ios:assembleScoutReleaseXCFramework -Pscout.enableIos=true -Prelease -PreleaseVersion="$RELEASE_VERSION"
 

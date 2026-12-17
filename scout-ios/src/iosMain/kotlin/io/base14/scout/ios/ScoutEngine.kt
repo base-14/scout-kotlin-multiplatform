@@ -12,6 +12,9 @@ import io.base14.scout.core.semantics.ScoutAttributes
 import io.base14.scout.core.semantics.ScoutSpans
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.darwin.Darwin
+import platform.darwin.DISPATCH_QUEUE_PRIORITY_DEFAULT
+import platform.darwin.dispatch_async
+import platform.darwin.dispatch_get_global_queue
 import kotlin.concurrent.Volatile
 
 /**
@@ -190,7 +193,11 @@ object ScoutEngine {
             currentScreenName?.let { m[ScoutAttributes.SCREEN_NAME] = it }
             m
         }
+        // Taken before the watchdog starts, which saves the next one under the same key.
+        val unfinishedHangs = runCatching { takeUnfinishedHangs() }.getOrDefault(emptyList())
         instrumentation = IosInstrumentation(created, processStartNanos).also { it.start() }
+        // Before the unclean-exit check and MetricKit (below), which must know these hangs.
+        if (unfinishedHangs.isNotEmpty()) created.runWhenEnabled { runCatching { reportUnfinishedHangs(unfinishedHangs) } }
         // Reports from an earlier enabled run wait for an enabled point when this launch starts disabled.
         if (effective.enableCrashTracking) {
             created.runWhenEnabled {
@@ -239,6 +246,15 @@ object ScoutEngine {
 
     internal fun crashTimeSessionAttrs(rawTimestamp: String?): Map<String, Any> =
         core?.crashTimeSessionAttrs(rawTimestamp) ?: emptyMap()
+
+    /** Sends what was recorded now, off the calling (main) thread. */
+    internal fun flushNow() {
+        val c = core ?: return
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT.toLong(), 0u)) { c.forceFlush() }
+    }
+
+    /** The screen the previous run was on when it ended (the one a crash report comes from). */
+    internal fun lastPersistedScreenName(): String? = core?.lastPersistedScreenName()
 
     private var currentScreenSpan: ScoutCore.ScoutSpan? = null
     private var currentScreenName: String? = null
@@ -424,7 +440,135 @@ object ScoutEngine {
         )
     }
 
-    /** A hang the in-process watchdog saw (Swift `AppHangWatchdog`). */
+    private val hangStore = IosKeyValueStore()
+    private val hangLock = platform.Foundation.NSLock()
+    private var pendingHang: PendingHang? = null
+
+    /**
+     * SDK-internal: called by the SDK's own hang watchdogs (ScoutKit's `AppHangWatchdog` and the
+     * engine's), not by apps. The watchdog saw the main thread hung for [elapsedMs], past its
+     * threshold. The hang is reported when it ends ([hangEnded]), with its whole length; saved
+     * until then so that a hang the app doesn't survive is reported on a later launch.
+     */
+    fun hangStarted(elapsedMs: Long, mainThreadStack: String, binaryImagesJson: String?) {
+        val c = core ?: return
+        c.addBreadcrumb("anr", "App not responding: ${elapsedMs}ms")
+        val now = epochMillis()
+        val hang =
+            PendingHang(
+                startMillis = now - elapsedMs,
+                lastSeenMillis = now,
+                stack = mainThreadStack,
+                binaryImagesJson = binaryImagesJson?.takeIf { it.isNotEmpty() },
+                screenName = currentScreenName,
+                pid = platform.posix.getpid(),
+                detectionMs = elapsedMs,
+            )
+        hangLock.lock()
+        try {
+            pendingHang = hang
+            hangStore.putStringDurable(PendingHang.STORE_KEY, hang.encode())
+        } finally {
+            hangLock.unlock()
+        }
+    }
+
+    /** SDK-internal (see [hangStarted]): the hang has lasted [elapsedMs] so far. */
+    fun hangContinues(elapsedMs: Long) {
+        hangLock.lock()
+        try {
+            val hang = pendingHang ?: return
+            val seen = hang.copy(lastSeenMillis = maxOf(hang.lastSeenMillis, hang.startMillis + elapsedMs))
+            pendingHang = seen
+            hangStore.putString(PendingHang.SEEN_KEY, seen.seenValue())
+        } finally {
+            hangLock.unlock()
+        }
+    }
+
+    /** SDK-internal (see [hangStarted]): the main thread answered again after [durationMs]. */
+    fun hangEnded(durationMs: Long) {
+        val hang: PendingHang
+        hangLock.lock()
+        try {
+            hang = pendingHang ?: return
+            pendingHang = null
+            hangStore.remove(PendingHang.SEEN_KEY)
+            hangStore.removeDurable(PendingHang.STORE_KEY)
+        } finally {
+            hangLock.unlock()
+        }
+        val ended = hang.copy(lastSeenMillis = hang.startMillis + maxOf(durationMs, hang.durationMs))
+        emitWatchdogHang(ended, nextLaunch = false, sessionAttrs = emptyMap(), breadcrumbs = breadcrumbsJson())
+        // Over: a later death of this process is not this hang's.
+        core?.markInProcessHangRecovered()
+    }
+
+    /**
+     * Moves the hang the previous run was in when it ended to the hangs still to report, before
+     * this run's watchdog saves its own under the same key, and returns all of those.
+     */
+    private fun takeUnfinishedHangs(): List<PendingHang> {
+        val earlier = PendingHang.decodeList(hangStore.getString(PendingHang.PREVIOUS_KEY))
+        val last =
+            PendingHang.decode(hangStore.getString(PendingHang.STORE_KEY))
+                ?.withSeen(hangStore.getString(PendingHang.SEEN_KEY))
+                ?: return earlier
+        val all = earlier + last
+        hangStore.putStringDurable(PendingHang.PREVIOUS_KEY, PendingHang.encodeList(all))
+        hangStore.remove(PendingHang.SEEN_KEY)
+        hangStore.removeDurable(PendingHang.STORE_KEY)
+        return all
+    }
+
+    /** Hangs earlier runs didn't survive: each reported in the session it happened in. */
+    private fun reportUnfinishedHangs(hangs: List<PendingHang>) {
+        val c = core ?: return
+        for (hang in hangs) {
+            if (occurredWhileDisabled(hang.startMillis)) continue
+            // The hang explains its process's death: no app_unclean_exit for it as well. Here,
+            // before the unclean-exit check, as the record flushAfterInProcessAnr keeps comes later.
+            c.noteDeathReported(hang.lastSeenMillis)
+            emitWatchdogHang(hang, nextLaunch = true, sessionAttrs = c.sessionAttrsAt(hang.startMillis), breadcrumbs = previousBreadcrumbsJson())
+        }
+        hangStore.removeDurable(PendingHang.PREVIOUS_KEY)
+    }
+
+    private fun emitWatchdogHang(
+        hang: PendingHang,
+        nextLaunch: Boolean,
+        sessionAttrs: Map<String, Any>,
+        breadcrumbs: String,
+    ) {
+        val c = core ?: return
+        val attrs = anrAttributes(hang.durationMs, hang.stack, "watchdog")
+        hang.binaryImagesJson?.let { attrs[ScoutAttributes.ANR_BINARY_IMAGES_JSON] = it }
+        // Named as scout-react sends them. Not recovered: the app ended while hung, and the
+        // duration runs to when it was last seen hung; sent on a later launch.
+        attrs["anr.recovered"] = (!nextLaunch).toString()
+        if (nextLaunch) attrs["anr.delivery"] = "next_launch"
+        hang.detectionMs?.let { attrs["anr.detection_ms"] = it }
+        attrs[ScoutAttributes.BREADCRUMBS] = breadcrumbs
+        hang.screenName?.let { attrs[ScoutAttributes.SCREEN_NAME] = it }
+        attrs.putAll(sessionAttrs)
+        val start = hang.startMillis * 1_000_000L
+        c.emit(
+            name = ScoutSpans.ANR,
+            attributes = attrs,
+            startNanos = start,
+            endNanos = start + hang.durationMs * 1_000_000L,
+            errorMessage = "Application Not Responding",
+        )
+        // So MetricKit's report of this hang, a launch or more later, isn't counted again. The
+        // hang began up to one poll before the watchdog's start time, which MetricKit doesn't count.
+        val pollMs = maxOf(200L, c.config.anrThresholdMs / 5)
+        c.flushAfterInProcessAnr(hang.startMillis, maxOf(0L, hang.durationMs - pollMs), hang.pid)
+    }
+
+    /**
+     * A hang the in-process watchdog saw, reported at once with the time it had lasted so far.
+     * The watchdogs in this SDK use [hangStarted] and [hangEnded], which report its whole length.
+     */
     fun reportAnr(durationMs: Long, mainThreadStack: String) = reportAnr(durationMs, mainThreadStack, null)
 
     /**
