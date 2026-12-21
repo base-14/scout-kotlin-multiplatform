@@ -7,6 +7,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.test.fail
 
 class AnrStackCaptureTest {
     @Test
@@ -20,7 +21,14 @@ class AnrStackCaptureTest {
             }, "main-stand-in")
         hung.start()
         started.await()
-        while (hung.state != Thread.State.WAITING) Thread.sleep(5)
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (hung.state != Thread.State.WAITING) {
+            if (System.nanoTime() > deadline) {
+                release.countDown()
+                fail("main-stand-in never parked; state ${hung.state}")
+            }
+            Thread.sleep(5)
+        }
 
         val capture = AnrStackCapture.capture(hung)
         release.countDown()
