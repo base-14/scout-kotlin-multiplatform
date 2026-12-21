@@ -88,4 +88,13 @@ class HangDetectorTest {
         assertEquals(7_500, ended.durationMs)
         assertNull(detector.paused(8_000))
     }
+
+    @Test
+    fun thePollIntervalHelperMatchesTheDetectors() {
+        for (threshold in listOf(250L, 1_000L, 2_000L, 5_000L, 10_000L)) {
+            assertEquals(HangDetector(threshold).pollIntervalMs, HangDetector.pollIntervalMs(threshold), "threshold $threshold")
+        }
+        assertEquals(200, HangDetector.pollIntervalMs(250))
+        assertEquals(1_000, HangDetector.pollIntervalMs(5_000))
+    }
 }

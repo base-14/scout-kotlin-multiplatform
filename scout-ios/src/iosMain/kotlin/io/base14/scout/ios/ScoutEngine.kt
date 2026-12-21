@@ -561,7 +561,7 @@ object ScoutEngine {
         )
         // So MetricKit's report of this hang, a launch or more later, isn't counted again. The
         // hang began up to one poll before the watchdog's start time, which MetricKit doesn't count.
-        val pollMs = maxOf(200L, c.config.anrThresholdMs / 5)
+        val pollMs = HangDetector.pollIntervalMs(c.config.anrThresholdMs)
         c.flushAfterInProcessAnr(hang.startMillis, maxOf(0L, hang.durationMs - pollMs), hang.pid)
     }
 
