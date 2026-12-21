@@ -51,6 +51,9 @@ kotlin {
             api(coreDependency)
             implementation(libs.ktor.client.darwin)
         }
+        iosTest.dependencies {
+            implementation(libs.kotlin.test)
+        }
     }
 }
 

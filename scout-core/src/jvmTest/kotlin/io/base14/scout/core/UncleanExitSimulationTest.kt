@@ -153,6 +153,18 @@ class UncleanExitSimulationTest {
         assertNotNull(launch(store).takeUncleanExit())
     }
 
+    @Test
+    fun aHangReportedWhenItEndsDoesNotHideALaterDeath() {
+        // iOS reports a hang once it is over: recovered before its record is saved.
+        val store = InMemoryKeyValueStore()
+        val dying = dieInForeground(store)
+        dying.emitSpan(ScoutSpans.ANR, mapOf("marker" to "ended"))
+        dying.flushAfterInProcessAnr(System.currentTimeMillis() - 8_000, 7_000, pid = facts.pid)
+        dying.markInProcessHangRecovered()
+        awaitHangSaved(store)
+        assertNotNull(launch(store).takeUncleanExit())
+    }
+
     private fun awaitHangSaved(store: KeyValueStore) {
         val deadline = System.currentTimeMillis() + 10_000
         while (store.getString("scout.in_process_hangs")?.contains("\"p\":4242") != true) {

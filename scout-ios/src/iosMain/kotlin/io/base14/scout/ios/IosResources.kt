@@ -154,6 +154,23 @@ private fun sysctlString(name: String): String? = memScoped {
     buf.toKString().takeIf { it.isNotBlank() }
 }
 
+/** When this process started (`kp_proc.p_starttime`), epoch nanoseconds; null if unreadable. */
+@OptIn(ExperimentalForeignApi::class)
+internal fun processStartEpochNanos(): Long? = memScoped {
+    val info = alloc<kinfo_proc>()
+    val size = alloc<size_tVar>()
+    size.value = sizeOf<kinfo_proc>().convert()
+    val mib = allocArray<IntVar>(4)
+    mib[0] = CTL_KERN
+    mib[1] = KERN_PROC
+    mib[2] = KERN_PROC_PID
+    mib[3] = getpid()
+    if (sysctl(mib, 4u, info.ptr, size.ptr, null, 0u) != 0) return null
+    val start = info.kp_proc.p_un.__p_starttime
+    if (start.tv_sec <= 0L) return null
+    start.tv_sec * 1_000_000_000L + start.tv_usec * 1_000L
+}
+
 /** P_TRACED: a debugger is attached at launch (Xcode's stop button kills the app in the foreground). */
 @OptIn(ExperimentalForeignApi::class)
 private fun beingDebugged(): Boolean = memScoped {
