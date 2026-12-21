@@ -25,6 +25,9 @@ on:
       - 'gradle.properties'
       - '.github/workflows/ios-tests.yml'
 
+permissions:
+  contents: read
+
 concurrency:
   group: ios-tests-${{ github.ref }}
   cancel-in-progress: true

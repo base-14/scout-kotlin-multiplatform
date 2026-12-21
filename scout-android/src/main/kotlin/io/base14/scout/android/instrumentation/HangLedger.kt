@@ -186,9 +186,9 @@ internal class HangLedger(
             seenStore: KeyValueStore,
         ) {
             seenStore.remove(KEY_SEEN)
-            store.remove(KEY_RECOVERED)
-            store.remove(KEY_UNFINISHED)
-            store.remove(KEY_HANG)
+            store.removeDurable(KEY_RECOVERED)
+            store.removeDurable(KEY_UNFINISHED)
+            store.removeDurable(KEY_HANG)
         }
     }
 }

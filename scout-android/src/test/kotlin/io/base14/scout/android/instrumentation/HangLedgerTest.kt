@@ -216,4 +216,23 @@ class HangLedgerTest {
         assertEquals(0, next.replay())
         assertTrue(sink.emitted.isEmpty())
     }
+
+    @Test
+    fun clearRemovesTheLedgerKeysDurably() {
+        val durable = ArrayList<String>()
+        val recording =
+            object : io.base14.scout.core.platform.KeyValueStore by store {
+                override fun removeDurable(key: String) {
+                    durable.add(key)
+                    store.removeDurable(key)
+                }
+            }
+
+        HangLedger.clear(recording, seenStore)
+
+        assertEquals(
+            setOf(HangLedger.KEY_HANG, HangLedger.KEY_RECOVERED, HangLedger.KEY_UNFINISHED),
+            durable.toSet(),
+        )
+    }
 }
