@@ -24,7 +24,7 @@ internal class HangDetector(
         data class Ended(val durationMs: Long) : Event
     }
 
-    val pollIntervalMs: Long = maxOf(200L, thresholdMs / 5)
+    val pollIntervalMs: Long = pollIntervalMs(thresholdMs)
 
     /** How much later than asked a sleep may end before this thread counts as stalled. */
     val stallSlackMs: Long = minOf(1_000L, thresholdMs - 2 * pollIntervalMs).coerceAtLeast(pollIntervalMs / 2)
@@ -80,5 +80,10 @@ internal class HangDetector(
         if (!inHang) return null
         inHang = false
         return Event.Ended(pausedAtMs - hangStartMs)
+    }
+
+    companion object {
+        /** How often the watchdog checks for a [thresholdMs] hang; also what reports of its hangs allow for. */
+        fun pollIntervalMs(thresholdMs: Long): Long = maxOf(200L, thresholdMs / 5)
     }
 }

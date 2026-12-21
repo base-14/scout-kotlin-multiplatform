@@ -1,0 +1,59 @@
+name: iOS tests
+
+# The iOS simulator tests, on PRs that touch scout-ios or what it builds from. make ci (ci.yml)
+# runs on Linux and skips iOS; before this they ran only in publish-ios.yml. Runner and setup as
+# publish-ios.yml.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scout-ios/**'
+      - 'scout-core/**'
+      - 'gradle/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle.properties'
+      - '.github/workflows/ios-tests.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scout-ios/**'
+      - 'scout-core/**'
+      - 'gradle/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle.properties'
+      - '.github/workflows/ios-tests.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios-tests:
+    name: iOS unit tests (simulator)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Cache Gradle and Kotlin/Native
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.konan
+          key: ios-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: ios-${{ runner.os }}-
+
+      - name: iOS unit tests (simulator)
+        run: ./gradlew :scout-ios:iosSimulatorArm64Test -Pscout.enableIos=true

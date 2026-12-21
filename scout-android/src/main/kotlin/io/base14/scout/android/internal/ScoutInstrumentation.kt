@@ -28,7 +28,11 @@ internal object ScoutInstrumentation {
         if (config.enableStartupTracking) safe { StartupInstrumentation(app, core).install() }
         if (config.enableScreenTracking) safe { ScreenInstrumentation(app, screenTracker).install() }
         if (config.enableCrashTracking) safe { CrashInstrumentation(core).install() }
-        if (config.enableAnrTracking) safe { anr = AnrInstrumentation(app, core).also { it.install() } }
+        if (config.enableAnrTracking) {
+            safe { anr = AnrInstrumentation(app, core).also { it.install() } }
+        } else {
+            safe { AnrInstrumentation.clearUnfinished(app) }
+        }
         if (config.enableCrashTracking) safe { NativeCrashHandler(app, core).install() }
         if (config.enableCrashTracking) safe { UncleanExitInstrumentation(app, core).install() }
         if (config.enableJankTracking) safe { JankInstrumentation(app, core).install() }

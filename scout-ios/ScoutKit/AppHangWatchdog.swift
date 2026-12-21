@@ -58,8 +58,6 @@ final class AppHangWatchdog {
         center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.lastHeartbeatNs = DispatchTime.now().uptimeNanoseconds
-            self.graceUntilNs = 0
-            self.graceHeartbeatNs = nil
             self.paused = false
         }
         #endif
@@ -68,6 +66,9 @@ final class AppHangWatchdog {
     private func loop() {
         while running {
             if paused {
+                // Here, not in the foreground observer: only this queue touches the grace.
+                graceUntilNs = 0
+                graceHeartbeatNs = nil
                 // Paused on the main thread, so a hang this watchdog saw had ended by then.
                 if inHang {
                     inHang = false

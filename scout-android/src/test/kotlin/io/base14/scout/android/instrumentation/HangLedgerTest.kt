@@ -194,4 +194,45 @@ class HangLedgerTest {
         next.takeUnfinished()
         assertEquals(0, next.replay())
     }
+
+    @Test
+    fun clearForgetsEveryHangLeftOnDisk() {
+        // One ended but undelivered, one taken but not replayed, one the process died in.
+        ledger(Sink().apply { deliver = false }).ended(hang(start = 1_000))
+        ledger(Sink()).takeUnfinished()
+        val l = ledger(Sink())
+        l.started(hang())
+        l.continues(hang(), 10_000 + 12_000)
+
+        HangLedger.clear(store, seenStore)
+
+        assertNull(store.getString(HangLedger.KEY_HANG))
+        assertNull(store.getString(HangLedger.KEY_RECOVERED))
+        assertNull(store.getString(HangLedger.KEY_UNFINISHED))
+        assertNull(seenStore.getString(HangLedger.KEY_SEEN))
+        val sink = Sink()
+        val next = ledger(sink)
+        next.takeUnfinished()
+        assertEquals(0, next.replay())
+        assertTrue(sink.emitted.isEmpty())
+    }
+
+    @Test
+    fun clearRemovesTheLedgerKeysDurably() {
+        val durable = ArrayList<String>()
+        val recording =
+            object : io.base14.scout.core.platform.KeyValueStore by store {
+                override fun removeDurable(key: String) {
+                    durable.add(key)
+                    store.removeDurable(key)
+                }
+            }
+
+        HangLedger.clear(recording, seenStore)
+
+        assertEquals(
+            setOf(HangLedger.KEY_HANG, HangLedger.KEY_RECOVERED, HangLedger.KEY_UNFINISHED),
+            durable.toSet(),
+        )
+    }
 }

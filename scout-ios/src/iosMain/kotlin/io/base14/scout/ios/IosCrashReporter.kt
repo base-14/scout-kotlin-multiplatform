@@ -82,6 +82,7 @@ internal object IosCrashReporter {
             attrs[ScoutAttributes.ERROR_HANDLING] = "unhandled"
             attrs[ScoutAttributes.ERROR_SOURCE_TYPE] = "ios"
             // Where the crash happened, under the key the crash rollups read (as Android sends it).
+            // The last run's screen: with several pending reports, the older ones get it too.
             ScoutEngine.lastPersistedScreenName()?.let { attrs[ScoutAttributes.CRASH_LAST_SCREEN] = it }
             ScoutEngine.reportNativeCrash(attrs, ScoutEngine.crashTimeSessionAttrs(parsed["crash_timestamp"]), null)
             reported++
