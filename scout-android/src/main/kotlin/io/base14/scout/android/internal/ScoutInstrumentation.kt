@@ -28,7 +28,7 @@ internal object ScoutInstrumentation {
         if (config.enableStartupTracking) safe { StartupInstrumentation(app, core).install() }
         if (config.enableScreenTracking) safe { ScreenInstrumentation(app, screenTracker).install() }
         if (config.enableCrashTracking) safe { CrashInstrumentation(core).install() }
-        if (config.enableAnrTracking) safe { AnrInstrumentation(core).install() }
+        if (config.enableAnrTracking) safe { anr = AnrInstrumentation(app, core).also { it.install() } }
         if (config.enableCrashTracking) safe { NativeCrashHandler(app, core).install() }
         if (config.enableCrashTracking) safe { UncleanExitInstrumentation(app, core).install() }
         if (config.enableJankTracking) safe { JankInstrumentation(app, core).install() }
@@ -37,12 +37,20 @@ internal object ScoutInstrumentation {
         safe { DynamicAttributes(app).install(core) }
     }
 
+    @Volatile private var anr: AnrInstrumentation? = null
+
+    /** The watchdog's hangs earlier processes didn't get out; after the crash replays. How many. */
+    fun replayUnfinishedHangs(): Int = anr?.replayUnfinished() ?: 0
+
+    /** How many reports it sent. */
     fun installExitInfoFallback(
         app: Application,
         core: ScoutCore,
         config: ScoutConfig,
-    ) {
-        if (config.enableCrashTracking) safe { ExitInfoInstrumentation(app, core).install() }
+        previousScreen: String? = null,
+    ): Int {
+        if (!config.enableCrashTracking) return 0
+        return runCatching { ExitInfoInstrumentation(app, core, previousScreen).install() }.getOrDefault(0)
     }
 
     /** After [installExitInfoFallback] and the crash replays, so the deaths they reported are known. */

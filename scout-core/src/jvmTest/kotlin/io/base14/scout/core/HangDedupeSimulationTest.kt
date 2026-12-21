@@ -100,6 +100,22 @@ class HangDedupeSimulationTest {
     }
 
     @Test
+    fun theDeliveryCallbackRunsOnceTheHangIsOutOrWhenNothingIsSent() {
+        val store = InMemoryKeyValueStore()
+        val scout = launch(store)
+        val start = System.currentTimeMillis() - 5_000
+        val delivered = java.util.concurrent.CountDownLatch(1)
+        scout.emitSpan(ScoutSpans.ANR, mapOf("marker" to "callback"))
+        scout.flushAfterInProcessAnr(start, 5_000, 4242) { delivered.countDown() }
+        assertTrue(delivered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+
+        scout.setEnabled(false)
+        var settled = false
+        scout.flushAfterInProcessAnr(start, 5_000, 4242) { settled = true }
+        assertTrue(settled, "disabled: nothing to deliver, nothing to keep")
+    }
+
+    @Test
     fun aRecoveredHangDoesNotAbsorbALaterFatalAnrOfTheSameProcess() {
         val store = InMemoryKeyValueStore()
         val scout = launch(store)
