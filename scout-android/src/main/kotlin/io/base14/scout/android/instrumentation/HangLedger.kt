@@ -179,5 +179,16 @@ internal class HangLedger(
         /** An ANR kill this soon after a hang ended is that hang's. */
         const val RECOVERED_BEFORE_KILL_MS = 10_000L
         private const val DEATH_SLACK_MS = 2_000L
+
+        /** Forgets every hang left on disk, e.g. when ANR tracking is off and nothing will replay them. */
+        fun clear(
+            store: KeyValueStore,
+            seenStore: KeyValueStore,
+        ) {
+            seenStore.remove(KEY_SEEN)
+            store.remove(KEY_RECOVERED)
+            store.remove(KEY_UNFINISHED)
+            store.remove(KEY_HANG)
+        }
     }
 }

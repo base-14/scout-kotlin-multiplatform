@@ -209,6 +209,15 @@ internal class AnrInstrumentation(
 
         @Volatile private var current: HangLedger? = null
 
+        /**
+         * ANR tracking is off: nothing will replay the hangs an earlier run left, so they are
+         * dropped rather than kept on disk. Main process only, as only it keeps hangs.
+         */
+        fun clearUnfinished(app: Application) {
+            if (!runCatching { CrossProcessOwner.isMainProcess(app) }.getOrDefault(false)) return
+            HangLedger.clear(AndroidKeyValueStore(app, STORE_NAME), AndroidKeyValueStore(app, SEEN_STORE_NAME))
+        }
+
         /** True when a hang replayed this launch is the one the OS killed [pid] for at [exitMillis]. */
         fun replayedHangCovers(
             pid: Int,
