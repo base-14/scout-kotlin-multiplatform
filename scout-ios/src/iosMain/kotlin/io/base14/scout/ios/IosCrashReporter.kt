@@ -51,6 +51,11 @@ internal object IosCrashReporter {
         KSCrash.sharedInstance.installWithConfiguration(config, null)
     }
 
+    /**
+     * Each report stays in KSCrash's store until a flush confirms its export
+     * ([ScoutCore.replaySaved]), so a launch that dies first leaves it for the next, which sends
+     * it again under the same crash.report_id (KSCrash's id).
+     */
     fun drainPending() {
         val store = KSCrashReportStore.defaultStoreWithError(null) ?: return
         val ids = store.reportIDs
@@ -58,11 +63,15 @@ internal object IosCrashReporter {
         var reported = 0
         for (id in ids) {
             val reportId = (id as? platform.Foundation.NSNumber)?.longLongValue ?: continue
-            val dict = store.reportForID(reportId)?.value ?: continue
-            val json = nsDictToJson(dict) ?: continue
-            val parsed = parseReport(json) ?: continue
-            // Captured while RUM was disabled: never reported.
-            if (ScoutEngine.crashReportOccurredWhileDisabled(parsed["crash_timestamp"])) continue
+            val parsed =
+                store.reportForID(reportId)?.value
+                    ?.let(::nsDictToJson)
+                    ?.let(::parseReport)
+            // Unreadable, or captured while RUM was disabled: never reported.
+            if (parsed == null || ScoutEngine.crashReportOccurredWhileDisabled(parsed["crash_timestamp"])) {
+                store.deleteReportWithID(reportId)
+                continue
+            }
             val attrs = LinkedHashMap<String, String>()
             for ((key, value) in parsed) {
                 if (key == LEGACY_REASON || key == LEGACY_MACH_CODE_NAME) continue
@@ -81,15 +90,26 @@ internal object IosCrashReporter {
             attrs[ScoutAttributes.ERROR_HANDLED] = "false"
             attrs[ScoutAttributes.ERROR_HANDLING] = "unhandled"
             attrs[ScoutAttributes.ERROR_SOURCE_TYPE] = "ios"
-            // Where the crash happened, under the key the crash rollups read (as Android sends it).
-            // The last run's screen: with several pending reports, the older ones get it too.
-            ScoutEngine.lastPersistedScreenName()?.let { attrs[ScoutAttributes.CRASH_LAST_SCREEN] = it }
-            ScoutEngine.reportNativeCrash(attrs, ScoutEngine.crashTimeSessionAttrs(parsed["crash_timestamp"]), null)
-            reported++
-            if (ScoutEngine.emitsAppCrashSibling()) {
-                sibling[ScoutAttributes.CRASH_LEGACY_SIBLING] = "true"
-                ScoutEngine.emitAppCrashSibling(sibling)
-            }
+            // The last run's screen and breadcrumbs (with several pending reports, the older ones
+            // get them too), kept from when the report was first sent.
+            val contextId = "kscrash." + (attrs["crash.report_id"] ?: reportId.toString())
+            val context = ScoutEngine.crashReplayContext(contextId)
+            context[ScoutAttributes.CRASH_LAST_SCREEN]?.let { attrs[ScoutAttributes.CRASH_LAST_SCREEN] = it }
+            val sent =
+                ScoutEngine.replaySavedCrash(
+                    emit = {
+                        ScoutEngine.reportNativeCrash(attrs, ScoutEngine.crashTimeSessionAttrs(parsed["crash_timestamp"]), null, context)
+                        if (ScoutEngine.emitsAppCrashSibling()) {
+                            sibling[ScoutAttributes.CRASH_LEGACY_SIBLING] = "true"
+                            ScoutEngine.emitAppCrashSibling(sibling, context)
+                        }
+                    },
+                    delete = {
+                        store.deleteReportWithID(reportId)
+                        ScoutEngine.forgetCrashReplayContext(contextId)
+                    },
+                )
+            if (sent) reported++
             // MetricKit reports a fatal crash again on a later launch; remembered so that copy is
             // dropped. User-reported and deadlock reports don't end the process, so MetricKit has none.
             if (attrs["crash.type"] in FATAL_TYPES) {
@@ -99,9 +119,8 @@ internal object IosCrashReporter {
                 ScoutEngine.recordInProcessCrash(parsed["crash_timestamp"], attrs["crash.bundle_version"], signal)
             }
         }
-        store.deleteAllReports()
-        // The reports are gone from KSCrash's store now: send them at once rather than at the next
-        // export (30 s by default), which a relaunched app that dies again soon never reaches.
+        // Sent at once rather than at the next export (30 s by default), which a relaunched app
+        // that dies again soon never reaches. The flush deletes the reports it confirms.
         if (reported > 0) ScoutEngine.flushNow()
     }
 

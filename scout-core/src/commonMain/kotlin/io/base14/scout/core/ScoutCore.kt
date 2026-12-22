@@ -366,7 +366,10 @@ class ScoutCore(
         noteDeathReported(millis)
         runCatching {
             val recent = MetricKitCrashes.decode(store.getString(KEY_IN_PROCESS_CRASHES))
-            recent.add(MetricKitCrashes.InProcessCrash(millis, buildVersion?.takeIf { it.isNotEmpty() }, signal))
+            val crash = MetricKitCrashes.InProcessCrash(millis, buildVersion?.takeIf { it.isNotEmpty() }, signal)
+            // A report sent again on a later launch (see [replaySaved]) is the same crash.
+            if (crash in recent) return@runCatching
+            recent.add(crash)
             store.putString(KEY_IN_PROCESS_CRASHES, MetricKitCrashes.encode(recent, epochMillis()))
         }
     }
@@ -438,20 +441,28 @@ class ScoutCore(
             lastHangRecoveredAt = null
         }
         flushScope.launch {
-            val (okBefore, failedBefore) = spanExportCounts()
+            val before = spanExportCounts()
             runCatching { spanProcessor?.forceFlush() }
-            // The processor's flush result doesn't say whether the upload worked; the exporter does.
-            val (okAfter, failedAfter) = spanExportCounts()
-            val delivered =
-                if (offlineBuffered) {
-                    okAfter > okBefore || failedAfter > failedBefore
-                } else {
-                    okAfter > okBefore && failedAfter == failedBefore
-                }
-            if (delivered) {
+            if (exportedSince(before)) {
                 recordInProcessHang(InProcessHangs.Hang(startMillis, durationMs, pid))
                 runCatching { onDelivered() }
             }
+        }
+    }
+
+    /**
+     * After a span processor flush: true when the spans it was given are out, read from the
+     * exporter's counts at [before] (the processor's flush result doesn't say whether the upload
+     * worked). Without the offline buffer every export since then must have succeeded; with it, a
+     * failed one leaves its spans on disk for a retry, so any export will do.
+     */
+    private fun exportedSince(before: Pair<Long, Long>): Boolean {
+        val (okBefore, failedBefore) = before
+        val (okAfter, failedAfter) = spanExportCounts()
+        return if (offlineBuffered) {
+            okAfter > okBefore || failedAfter > failedBefore
+        } else {
+            okAfter > okBefore && failedAfter == failedBefore
         }
     }
 
@@ -751,8 +762,19 @@ class ScoutCore(
 
     fun forceFlush() {
         if (!isEnabled) return
+        // Taken now, so they cover exactly the reports emitted before this flush.
+        val replays = replayLock.withLock {
+            val taken = replayedSince?.let { it to ArrayList(replayDeletes) }
+            replayedSince = null
+            replayDeletes.clear()
+            taken
+        }
         flushScope.launch {
             runCatching { spanProcessor?.forceFlush() }
+            // Not confirmed: the saved copies stay for the next launch, which sends them again.
+            if (replays != null && exportedSince(replays.first)) {
+                for (delete in replays.second) runCatching { delete() }
+            }
             runCatching { logProcessor?.forceFlush() }
         }
         runCatching { metricEmitter.flush() }
@@ -965,6 +987,7 @@ class ScoutCore(
         }
         span.setStatus(status)
         span.end(endNanos)
+        replayEmitted.set(true)
         sessionManager.touch()
     }
 
@@ -1268,16 +1291,18 @@ class ScoutCore(
     fun persistCrash(attributes: Map<String, Any>) {
         // A crash while disabled is never reported, not even on a later enabled launch.
         if (!isEnabled) return
+        // The report's id, kept with it: a report sent again (see [replaySaved]) keeps its id.
+        val name = randomUuidString()
         val obj = buildJsonObject {
             for ((k, v) in attributes) put(k, v.toString())
             put(KEY_CRASH_EPOCH_MILLIS, epochMillis().toString())
+            put(KEY_CRASH_REPORT_ID, name)
         }
         val payload = obj.toString()
         val dir = pendingCrashDir
         if (dir != null) {
             val written = runCatching {
                 systemFileSystem().createDirectories(dir)
-                val name = randomUuidString()
                 val tmp = dir / "$name.tmp"
                 val bytes = payload.encodeToByteArray()
                 val handle = systemFileSystem().openReadWrite(tmp)
@@ -1299,43 +1324,59 @@ class ScoutCore(
         replayPendingCrashes()
     }
 
-    /** As [replayPendingCrash]; how many crash reports it found to replay. */
+    /**
+     * As [replayPendingCrash]; how many crash reports it found to replay. Each report stays on
+     * disk until a flush confirms its export ([replaySaved]), so a launch that dies first leaves
+     * it to the next. A report this process already replayed isn't replayed again.
+     */
     fun replayPendingCrashes(): Int {
         if (!isEnabled) return 0
-        val payloads = ArrayList<String>()
-        store.getString(KEY_PENDING_CRASH)?.let {
-            store.remove(KEY_PENDING_CRASH)
-            payloads.add(it)
+        val found = ArrayList<Triple<String, String?, () -> Unit>>()
+        store.getString(KEY_PENDING_CRASH)?.let { raw ->
+            if (replayedPayloads.add(KEY_PENDING_CRASH + raw)) {
+                // Only this payload: a crash saved under the key since is another report.
+                found.add(Triple(raw, null) { if (store.getString(KEY_PENDING_CRASH) == raw) store.removeDurable(KEY_PENDING_CRASH) })
+            }
         }
         pendingCrashDir?.let { dir ->
             runCatching {
                 for (f in systemFileSystem().list(dir)) {
-                    if (!f.name.endsWith(".json")) continue
-                    runCatching { systemFileSystem().read(f) { readUtf8() } }
-                        .getOrNull()?.takeIf { it.isNotBlank() }?.let { payloads.add(it) }
-                    runCatching { systemFileSystem().delete(f) }
+                    if (!f.name.endsWith(".json") || !replayedPayloads.add(f.toString())) continue
+                    val delete = {
+                        runCatching { systemFileSystem().delete(f) }
+                        Unit
+                    }
+                    val raw = runCatching { systemFileSystem().read(f) { readUtf8() } }.getOrNull()
+                    if (raw.isNullOrBlank()) delete() else found.add(Triple(raw, f.name.removeSuffix(".json"), delete))
                 }
             }
         }
-        for (raw in payloads) replayCrashPayload(raw)
-        return payloads.size
+        for ((raw, fileId, delete) in found) replaySaved(emit = { replayCrashPayload(raw, fileId) }, delete = delete)
+        return found.size
     }
 
-    private fun replayCrashPayload(raw: String) {
+    /** Saved reports read by this process (store key + payload, or file path), so it sends each once. */
+    private val replayedPayloads = HashSet<String>()
+
+    private fun replayCrashPayload(raw: String, fileId: String?) {
         val obj = runCatching { crashJson.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
         val attrs = LinkedHashMap<String, Any>()
         var persistMillis: Long? = null
+        var reportId: String? = null
         for ((k, v) in obj) {
-            if (k == KEY_CRASH_EPOCH_MILLIS) {
-                persistMillis = v.jsonPrimitive.content.toLongOrNull()
-                continue
+            when (k) {
+                KEY_CRASH_EPOCH_MILLIS -> persistMillis = v.jsonPrimitive.content.toLongOrNull()
+                KEY_CRASH_REPORT_ID -> reportId = v.jsonPrimitive.content.takeIf { it.isNotBlank() }
+                else -> attrs[k] = v.jsonPrimitive.content
             }
-            attrs[k] = v.jsonPrimitive.content
         }
         if (persistMillis?.let(::occurredWhileDisabled) == true) return
         val type = attrs[ScoutAttributes.ERROR_TYPE]?.toString()
         val message = attrs[ScoutAttributes.ERROR_MESSAGE]?.toString()
-        attrs[ScoutAttributes.ERROR_ID] = randomUuidString()
+        // Saved before reports carried an id: the file's name, a UUID made when it was saved.
+        val id = reportId ?: fileId ?: randomUuidString()
+        attrs[ScoutAttributes.ERROR_ID] = id
+        attrs[CRASH_REPORT_ID] = id
         attrs[ScoutAttributes.ERROR_HANDLED] = "false"
         attrs[ScoutAttributes.ERROR_HANDLING] = "unhandled"
         attrs[ScoutAttributes.ERROR_SOURCE_TYPE] = "android"
@@ -1351,6 +1392,96 @@ class ScoutCore(
         emitSpan(ScoutSpans.NATIVE_CRASH, attrs, status = StatusData.Error(statusMessage))
         persistMillis?.let { markCrashReported(it) }
     }
+
+    private val replayLock = ScoutLock()
+
+    /** The exporter's counts before the first report replayed since the last [forceFlush]. */
+    private var replayedSince: Pair<Long, Long>? = null
+    private val replayDeletes = ArrayList<() -> Unit>()
+
+    /** Set by every span emitted on this thread; read by [replaySaved]. */
+    private val replayEmitted = ThreadFlag()
+
+    /**
+     * Replays one report an earlier process saved, such as the crash it died in. [emit] sends it
+     * and [delete] removes the saved copy. [delete] runs only once a [forceFlush] confirms the
+     * export, so a launch that dies before then leaves the report for the next launch, which
+     * sends it again; the report should carry an id that stays the same, so the copies can be
+     * told apart from two crashes. A report [emit] doesn't send (sampled out, dropped by
+     * `beforeSend`, from a disabled stretch) is deleted now. True when it was sent.
+     */
+    @HiddenFromObjC
+    fun replaySaved(
+        emit: () -> Unit,
+        delete: () -> Unit,
+    ): Boolean {
+        replayLock.withLock { if (replayedSince == null) replayedSince = spanExportCounts() }
+        replayEmitted.set(false)
+        runCatching { emit() }
+        val sent = replayEmitted.get()
+        replayEmitted.set(false)
+        if (sent) {
+            replayLock.withLock { replayDeletes.add(delete) }
+        } else {
+            runCatching { delete() }
+        }
+        return sent
+    }
+
+    /**
+     * What a saved report takes from the process before this one (its screen, breadcrumbs and
+     * session) when it is first replayed, kept under [reportId] until [forgetReplayContext]. A
+     * later launch that sends the report again ([replaySaved]) sends the same: by then the
+     * process before it is another one.
+     */
+    @HiddenFromObjC
+    fun replayContext(
+        reportId: String,
+        compute: () -> Map<String, String>,
+    ): Map<String, String> =
+        replayLock.withLock {
+            val all = readReplayContexts()
+            all[reportId] ?: compute().also { context ->
+                all[reportId] = context
+                // The oldest first: a report whose copy is gone some other way doesn't keep its context forever.
+                val kept = all.entries.toList().takeLast(REPLAY_CONTEXT_LIMIT)
+                runCatching { store.putStringDurable(KEY_REPLAY_CONTEXTS, encodeReplayContexts(kept)) }
+            }
+        }
+
+    /** The report's saved copy is gone: its [replayContext] goes too. */
+    @HiddenFromObjC
+    fun forgetReplayContext(reportId: String) {
+        replayLock.withLock {
+            val all = readReplayContexts()
+            if (all.remove(reportId) == null) return@withLock
+            runCatching {
+                if (all.isEmpty()) {
+                    store.removeDurable(KEY_REPLAY_CONTEXTS)
+                } else {
+                    store.putStringDurable(KEY_REPLAY_CONTEXTS, encodeReplayContexts(all.entries))
+                }
+            }
+        }
+    }
+
+    private fun readReplayContexts(): LinkedHashMap<String, Map<String, String>> {
+        val out = LinkedHashMap<String, Map<String, String>>()
+        val raw = store.getString(KEY_REPLAY_CONTEXTS) ?: return out
+        runCatching {
+            for ((id, v) in crashJson.parseToJsonElement(raw).jsonObject) {
+                out[id] = v.jsonObject.mapValues { it.value.jsonPrimitive.content }
+            }
+        }
+        return out
+    }
+
+    private fun encodeReplayContexts(entries: Collection<Map.Entry<String, Map<String, String>>>): String =
+        buildJsonObject {
+            for ((id, context) in entries) {
+                put(id, buildJsonObject { for ((k, v) in context) put(k, v) })
+            }
+        }.toString()
 
     @Serializable
     private data class RootSnapshot(
@@ -1550,6 +1681,12 @@ class ScoutCore(
         const val MAX_SESSION_WINDOW_MS = 5L * 60_000
         const val KEY_ACTIVE_ROOT = "scout.active_root"
         const val KEY_CRASH_EPOCH_MILLIS = "scout.crash_epoch_millis"
+        const val KEY_CRASH_REPORT_ID = "scout.crash_report_id"
+
+        /** As the NDK and KSCrash reports carry it. */
+        const val CRASH_REPORT_ID = "crash.report_id"
+        const val KEY_REPLAY_CONTEXTS = "scout.replay_contexts"
+        const val REPLAY_CONTEXT_LIMIT = 20
         const val REPORTED_CRASH_LIMIT = 50
         const val KEY_DISABLED_SINCE = "scout.disabled_since"
 

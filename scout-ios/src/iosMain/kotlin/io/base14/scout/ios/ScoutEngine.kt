@@ -256,6 +256,39 @@ object ScoutEngine {
     /** The screen the previous run was on when it ended (the one a crash report comes from). */
     internal fun lastPersistedScreenName(): String? = core?.lastPersistedScreenName()
 
+    /** The previous run's breadcrumbs and screen, as a crash report of it carries them. */
+    private fun previousRunAttrs(): Map<String, String> =
+        buildMap {
+            put(ScoutAttributes.BREADCRUMBS, previousBreadcrumbsJson())
+            core?.lastPersistedScreenName()?.let { put(ScoutAttributes.SCREEN_NAME, it) }
+        }
+
+    private fun contextAttrs(context: Map<String, String>): Map<String, String> =
+        context.filterKeys { it == ScoutAttributes.BREADCRUMBS || it == ScoutAttributes.SCREEN_NAME }
+
+    /**
+     * The previous run's breadcrumbs and screen for the saved crash report [id], as when it was
+     * first sent: a later launch that sends it again (see [replaySavedCrash]) has another run
+     * before it. Also under crash.last_screen.
+     */
+    internal fun crashReplayContext(id: String): Map<String, String> {
+        val c = core ?: return emptyMap()
+        return c.replayContext(id) {
+            val attrs = previousRunAttrs()
+            attrs + listOfNotNull(attrs[ScoutAttributes.SCREEN_NAME]?.let { ScoutAttributes.CRASH_LAST_SCREEN to it })
+        }
+    }
+
+    internal fun forgetCrashReplayContext(id: String) {
+        core?.forgetReplayContext(id)
+    }
+
+    /** [ScoutCore.replaySaved]: [delete] runs once a flush confirms the export. True when sent. */
+    internal fun replaySavedCrash(emit: () -> Unit, delete: () -> Unit): Boolean {
+        val c = core ?: return false
+        return c.replaySaved(emit, delete)
+    }
+
     private var currentScreenSpan: ScoutCore.ScoutSpan? = null
     private var currentScreenName: String? = null
     private var screenEnterNanos: Long = 0
@@ -403,13 +436,18 @@ object ScoutEngine {
 
     /**
      * [sessionAttrs] place the crash in the session it happened in (and say so), [startNanos] at
-     * the time it happened when that is known only now.
+     * the time it happened when that is known only now. [context] is what the process before
+     * this one left ([crashReplayContext]); without it, read now.
      */
-    internal fun reportNativeCrash(attributes: Map<String, String>, sessionAttrs: Map<String, Any>, startNanos: Long?) {
+    internal fun reportNativeCrash(
+        attributes: Map<String, String>,
+        sessionAttrs: Map<String, Any>,
+        startNanos: Long?,
+        context: Map<String, String>? = null,
+    ) {
         val attrs = LinkedHashMap<String, Any>(attributes)
         // The crash killed the previous session, so use that session's persisted breadcrumb trail.
-        attrs[ScoutAttributes.BREADCRUMBS] = previousBreadcrumbsJson()
-        core?.lastPersistedScreenName()?.let { attrs[ScoutAttributes.SCREEN_NAME] = it }
+        attrs.putAll(context?.let(::contextAttrs) ?: previousRunAttrs())
         attrs.putAll(sessionAttrs)
         val start = startNanos ?: epochNanos()
         core?.emit(
@@ -425,14 +463,13 @@ object ScoutEngine {
     @Deprecated("Crashes are reported as native_crash; app_crash is the KSCrash report's legacy sibling.")
     fun reportAppCrash(attributes: Map<String, String>) = emitAppCrashSibling(attributes)
 
-    internal fun emitAppCrashSibling(attributes: Map<String, String>) {
+    internal fun emitAppCrashSibling(attributes: Map<String, String>, context: Map<String, String>? = null) {
         val attrs = LinkedHashMap<String, Any>(attributes)
         attrs[ScoutAttributes.ERROR_ID] = randomUuidString()
         attrs[ScoutAttributes.ERROR_HANDLED] = "false"
         attrs[ScoutAttributes.ERROR_HANDLING] = "unhandled"
         attrs[ScoutAttributes.ERROR_SOURCE_TYPE] = "ios"
-        attrs[ScoutAttributes.BREADCRUMBS] = previousBreadcrumbsJson()
-        core?.lastPersistedScreenName()?.let { attrs[ScoutAttributes.SCREEN_NAME] = it }
+        attrs.putAll(context?.let(::contextAttrs) ?: previousRunAttrs())
         core?.emit(
             name = ScoutSpans.APP_CRASH,
             attributes = attrs,
