@@ -18,6 +18,9 @@ import kotlin.test.fail
 /** OTLP/JSON sink that records every request on any path. */
 internal class OtlpSink : AutoCloseable {
     val requests = AtomicInteger(0)
+
+    /** The HTTP status every request gets; recorded whatever it is. */
+    @Volatile var status = 200
     private val traces = CopyOnWriteArrayList<JsonElement>()
     private val logs = CopyOnWriteArrayList<JsonElement>()
     private val metrics = CopyOnWriteArrayList<JsonElement>()
@@ -31,7 +34,7 @@ internal class OtlpSink : AutoCloseable {
                 "/v1/logs" -> logs += Json.parseToJsonElement(body)
                 "/v1/metrics" -> metrics += Json.parseToJsonElement(body)
             }
-            ex.sendResponseHeaders(200, -1)
+            ex.sendResponseHeaders(status, -1)
             ex.close()
         }
         start()

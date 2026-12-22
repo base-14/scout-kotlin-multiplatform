@@ -8,6 +8,7 @@ import io.base14.scout.android.internal.AndroidKeyValueStore
 import io.base14.scout.android.internal.CrossProcessOwner
 import io.base14.scout.android.internal.CurrentScreen
 import io.base14.scout.android.internal.secondsString
+import io.base14.scout.core.ReportIds
 import io.base14.scout.core.ScoutCore
 import io.base14.scout.core.semantics.ScoutAttributes
 import io.base14.scout.core.semantics.ScoutSpans
@@ -171,10 +172,16 @@ internal class AnrInstrumentation(
                     ScoutAttributes.CRASH_TYPE to "anr",
                     ScoutAttributes.ERROR_MESSAGE to message,
                     ScoutAttributes.ANR_SOURCE to "watchdog",
+                    // The same on every launch that sends this hang (live, then again if the
+                    // process died before the export was confirmed).
+                    ANR_REPORT_ID to reportIdOf(hang),
                 )
             if (!live) {
                 attrs.putAll(core.sessionAttrsAt(hang.startMillis))
                 attrs[ANR_DELIVERY] = "next_launch"
+                // The breadcrumbs of the process before the first launch that sent it.
+                core.replayContext(reportIdOf(hang)) { mapOf(ScoutAttributes.BREADCRUMBS to core.breadcrumbs.previousSessionJson) }
+                    .forEach { (k, v) -> attrs[k] = v }
             }
             val start = hang.startMillis * 1_000_000L
             core.emit(
@@ -195,6 +202,18 @@ internal class AnrInstrumentation(
             // It is over: a later ANR kill of this process is another hang.
             core.markInProcessHangRecovered()
         }
+
+        override fun replay(
+            hang: UnfinishedHang,
+            delete: () -> Unit,
+        ) {
+            core.replaySaved(emit = { emit(hang, live = false) }) {
+                delete()
+                core.forgetReplayContext(reportIdOf(hang))
+            }
+        }
+
+        private fun reportIdOf(hang: UnfinishedHang) = ReportIds.of("anr", core.identity.anonymousId, hang.pid.toString(), hang.startMillis.toString())
     }
 
     companion object {
@@ -203,6 +222,7 @@ internal class AnrInstrumentation(
         private const val ANR_DETECTION_MS = "anr.detection_ms"
         private const val ANR_RECOVERED = "anr.recovered"
         private const val ANR_DELIVERY = "anr.delivery"
+        private const val ANR_REPORT_ID = "anr.report_id"
 
         /** How much later than asked a sleep may end before it counts as the process being paused. */
         private const val OVERSLEEP_SLACK_MS = 1_000L

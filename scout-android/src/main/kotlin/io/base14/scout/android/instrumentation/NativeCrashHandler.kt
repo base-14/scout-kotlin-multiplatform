@@ -1,14 +1,16 @@
 package io.base14.scout.android.instrumentation
 
 import android.app.Application
+import android.os.Build
+import android.system.Os
 import io.base14.scout.android.internal.CurrentScreen
 import io.base14.scout.core.ScoutCore
 import io.base14.scout.core.platform.epochMillis
 import io.base14.scout.core.platform.isoUtc
-import io.base14.scout.core.platform.randomUuidString
 import io.base14.scout.core.semantics.ScoutAttributes
 import io.base14.scout.core.semantics.ScoutSpans
 import java.io.File
+import java.util.UUID
 
 internal class NativeCrashHandler(private val app: Application, private val core: ScoutCore) {
     private val crashFile = File(app.cacheDir, "scout_native_crash")
@@ -35,8 +37,8 @@ internal class NativeCrashHandler(private val app: Application, private val core
             val slot = file.name.removePrefix(PENDING_CRASH)
             runCatching { drainPrevious(file, File(app.cacheDir, "$PENDING_IMAGES$slot")) }
         }
-        // The report files are gone now; until the batch is exported the crash lives only in
-        // memory. Counted for the one flush at the end of startup (see Scout.initialize).
+        // Counted for the one flush at the end of startup (see Scout.initialize). The report
+        // files are deleted once their export succeeds (ScoutCore.replaySaved).
         replayedThisLaunch += pending.size
     }
 
@@ -44,7 +46,7 @@ internal class NativeCrashHandler(private val app: Application, private val core
         pendingCrashFile: File,
         pendingImagesFile: File,
     ) {
-        val crashedAt = pendingCrashFile.lastModified()
+        val crashedAt = modifiedMillis(pendingCrashFile)
         if (core.occurredWhileDisabled(crashedAt)) {
             // Written by a crash while RUM was disabled: never reported.
             runCatching { pendingCrashFile.delete() }
@@ -53,9 +55,22 @@ internal class NativeCrashHandler(private val app: Application, private val core
         }
         val report = runCatching { pendingCrashFile.readText() }.getOrNull()
         val images = runCatching { if (pendingImagesFile.exists()) pendingImagesFile.readText() else null }.getOrNull()
-        runCatching { pendingCrashFile.delete() }
-        runCatching { pendingImagesFile.delete() }
-        if (report.isNullOrBlank()) return
+        if (report.isNullOrBlank()) {
+            runCatching { pendingCrashFile.delete() }
+            runCatching { pendingImagesFile.delete() }
+            return
+        }
+        val reportId = reportIdOf(crashedAt, report)
+        // What the process before this one left, as when the report was first sent.
+        val context =
+            core.replayContext(reportId) {
+                buildMap {
+                    put(ScoutAttributes.CRASH_LAST_SCREEN, core.lastPersistedScreenName() ?: CurrentScreen.name ?: "")
+                    core.breadcrumbs.previousSessionJson.takeIf { it.isNotBlank() && it != "[]" }
+                        ?.let { put(ScoutAttributes.BREADCRUMBS, it) }
+                    core.lastPersistedSessionAttrs()?.forEach { (k, v) -> put(k, v.toString()) }
+                }
+            }
 
         val parsed = NativeCrashReport.parse(report)
         val signalName = parsed.signalName
@@ -72,7 +87,6 @@ internal class NativeCrashHandler(private val app: Application, private val core
                 "crash.registers_json" to registersToJson(parsed.registers),
                 // The report file is written by the signal handler, so its time is the crash's.
                 ScoutAttributes.CRASH_TIMESTAMP to isoUtc(crashedAt.takeIf { it > 0 } ?: epochMillis()),
-                ScoutAttributes.CRASH_LAST_SCREEN to (core.lastPersistedScreenName() ?: CurrentScreen.name ?: ""),
             )
         val codeName = io.base14.scout.android.internal.CrashContext.signalCodeName(signalName, signalCode)
         attrs["crash.signal_code_name"] = codeName
@@ -80,7 +94,7 @@ internal class NativeCrashHandler(private val app: Application, private val core
         if (signalName.isNotEmpty()) {
             attrs[ScoutAttributes.CRASH_REASON] = if (codeName.isNotEmpty()) "$signalName ($codeName)" else signalName
         }
-        attrs["crash.report_id"] = randomUuidString()
+        attrs["crash.report_id"] = reportId
         attrs["crash.report_type"] = "native_signal"
         attrs["crash.report_version"] = "1.0"
         if (parsed.threadCount > 0) attrs["crash.thread_count"] = parsed.threadCount
@@ -94,9 +108,7 @@ internal class NativeCrashHandler(private val app: Application, private val core
         if (parsed.callerFromLinkRegister) attrs["crash.caller_from_lr"] = true
         parsed.memoryMap.takeIf { it.isNotEmpty() }?.let { attrs["crash.memory_map"] = it }
         attrs.putAll(io.base14.scout.android.internal.CrashContext.collect(app))
-        core.breadcrumbs.previousSessionJson.takeIf { it.isNotBlank() && it != "[]" }
-            ?.let { attrs[ScoutAttributes.BREADCRUMBS] = it }
-        core.lastPersistedSessionAttrs()?.let { attrs.putAll(it) }
+        attrs.putAll(context)
         images?.takeIf { it.isNotBlank() }?.let {
             attrs["crash.binary_images_json"] = imagesToJson(it)
             attrs["crash.binary_images_count"] = it.lineSequence().count { l -> l.isNotBlank() }
@@ -107,12 +119,30 @@ internal class NativeCrashHandler(private val app: Application, private val core
         // and numbers are masked here, so one failure has one status message; the exact text is
         // in crash.abort_message.
         val message = parsed.abortMessage?.let { "Native crash ($signalName): ${statusText(it)}" }
-        core.emit(ScoutSpans.NATIVE_CRASH, attrs, errorMessage = message ?: "Native crash ($signalName)")
+        core.replaySaved(
+            emit = { core.emit(ScoutSpans.NATIVE_CRASH, attrs, errorMessage = message ?: "Native crash ($signalName)") },
+            delete = {
+                runCatching { pendingCrashFile.delete() }
+                runCatching { pendingImagesFile.delete() }
+                core.forgetReplayContext(reportId)
+            },
+        )
         @Suppress("DEPRECATION")
         core.nativeCrashesCapturedThisLaunch++
         // Exit info finds this death already reported, whether the OS recorded it as a native
         // crash or, as it can when the handler re-raises the signal, as a JVM crash.
         core.markCrashReported(crashedAt.takeIf { it > 0 } ?: epochMillis())
+    }
+
+    /**
+     * When the signal handler wrote [file], in milliseconds. File.lastModified has only whole
+     * seconds on some Android versions (Android 10 among them); stat's st_mtim has the rest.
+     */
+    private fun modifiedMillis(file: File): Long {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            runCatching { Os.stat(file.path).st_mtim }.getOrNull()?.let { return it.tv_sec * 1_000L + it.tv_nsec / 1_000_000L }
+        }
+        return file.lastModified()
     }
 
     private fun statusText(abortMessage: String): String =
@@ -151,6 +181,15 @@ internal class NativeCrashHandler(private val app: Application, private val core
 
         private val HEX = Regex("0x[0-9a-fA-F]+")
         private val NUMBER = Regex("\\b\\d+\\b")
+
+        /**
+         * The report's crash.report_id, from the report itself: a launch that sends it again (the
+         * one before died before the export was confirmed) sends it under the same id.
+         */
+        internal fun reportIdOf(
+            crashedAt: Long,
+            report: String,
+        ): String = UUID.nameUUIDFromBytes("$crashedAt\n$report".toByteArray()).toString()
 
         /** NDK reports drained this launch, read once by startup's flush. */
         @Volatile var replayedThisLaunch = 0

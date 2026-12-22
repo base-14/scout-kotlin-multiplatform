@@ -34,6 +34,9 @@ class ScoutOtlpJsonSpanExporter(
 
     private val url = endpoint.trimEnd('/') + "/v1/traces"
 
+    /** As [onExported], with the spans of the upload. */
+    internal var onSpansExported: ((List<SpanData>, Boolean) -> Unit)? = null
+
     override suspend fun export(telemetry: List<SpanData>): OperationResultCode {
         if (telemetry.isEmpty()) return OperationResultCode.Success
         if (!exportAllowed()) {
@@ -57,11 +60,13 @@ class ScoutOtlpJsonSpanExporter(
             }
             if (ok) {
                 onExported(true)
+                onSpansExported?.let { runCatching { it(telemetry, true) } }
                 return OperationResultCode.Success
             }
             attempt++
         }
         onExported(false)
+        onSpansExported?.let { runCatching { it(telemetry, false) } }
         return OperationResultCode.Failure
     }
 

@@ -42,6 +42,14 @@ class HangLedgerTest {
         ) {
             if (deliver) onDelivered()
         }
+
+        override fun replay(
+            hang: UnfinishedHang,
+            delete: () -> Unit,
+        ) {
+            emit(hang, live = false)
+            if (deliver) delete()
+        }
     }
 
     private fun ledger(
@@ -234,5 +242,58 @@ class HangLedgerTest {
             setOf(HangLedger.KEY_HANG, HangLedger.KEY_RECOVERED, HangLedger.KEY_UNFINISHED),
             durable.toSet(),
         )
+    }
+
+    @Test
+    fun aReplayedHangStaysSavedUntilItsReportIsOut() {
+        val first = ledger(Sink())
+        first.takeUnfinished()
+        first.started(hang())
+
+        // This launch sends it, then dies before the export.
+        val dying = ledger(Sink().apply { deliver = false })
+        dying.takeUnfinished()
+        assertEquals(1, dying.replay())
+
+        val sink = Sink()
+        val next = ledger(sink)
+        next.takeUnfinished()
+        assertEquals(1, next.replay(), "sent again by the next launch")
+        assertEquals(10_000, sink.emitted.single().first.startMillis)
+
+        val third = ledger(Sink())
+        third.takeUnfinished()
+        assertEquals(0, third.replay(), "forgotten once out")
+    }
+
+    @Test
+    fun onlyTheDeliveredHangIsForgotten() {
+        val first = ledger(Sink())
+        first.takeUnfinished()
+        first.started(hang(start = 10_000, pid = 100))
+        val second = ledger(Sink())
+        second.takeUnfinished()
+        second.started(hang(start = 50_000, pid = 200))
+
+        // One of the two is delivered.
+        var calls = 0
+        val sink =
+            object : HangLedger.Sink by Sink() {
+                override fun replay(
+                    hang: UnfinishedHang,
+                    delete: () -> Unit,
+                ) {
+                    if (calls++ == 0) delete()
+                }
+            }
+        val third = HangLedger(store, seenStore, true, sink)
+        third.takeUnfinished()
+        assertEquals(2, third.replay())
+
+        val last = Sink()
+        val fourth = ledger(last)
+        fourth.takeUnfinished()
+        assertEquals(1, fourth.replay())
+        assertEquals(50_000, last.emitted.single().first.startMillis)
     }
 }

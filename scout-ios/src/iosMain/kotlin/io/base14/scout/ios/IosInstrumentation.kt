@@ -64,6 +64,12 @@ internal class IosInstrumentation(
                 longTaskMs = core.config.longTaskThresholdMs.toDouble(),
                 frozenMs = core.config.frozenFrameThresholdMs.toDouble(),
             )
+            // The display link stops in the background: the first frame back would otherwise span
+            // the whole time away and be reported as a frozen frame.
+            val center = NSNotificationCenter.defaultCenter
+            val queue = NSOperationQueue.mainQueue
+            center.addObserverForName(UIApplicationDidEnterBackgroundNotification, null, queue) { _ -> IosFrameWatcher.pause() }
+            center.addObserverForName(UIApplicationWillEnterForegroundNotification, null, queue) { _ -> IosFrameWatcher.resume() }
         }
         if (core.config.enableScreenTracking) {
             IosScreenTracking.install()

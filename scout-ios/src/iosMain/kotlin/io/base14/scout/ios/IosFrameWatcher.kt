@@ -31,21 +31,47 @@ internal object IosFrameWatcher {
         target.lastTimestamp = 0.0
     }
 
+    /** The app went to the background (call on the main thread): the display link stops there. */
+    fun pause() = target.pause()
+
+    /** Back in the foreground (call on the main thread): the next frame starts the count again. */
+    fun resume() = target.resume()
+
     internal class Ticker : NSObject() {
         var lastTimestamp: Double = 0.0
         var longTaskMs: Double = 100.0
         var frozenMs: Double = 700.0
 
+        /** In the background, where the time between two frames is no frame at all. */
+        private var paused: Boolean = false
+
+        fun pause() {
+            paused = true
+        }
+
+        fun resume() {
+            paused = false
+            lastTimestamp = 0.0
+        }
+
         @kotlinx.cinterop.ObjCAction
         fun scoutTick(link: CADisplayLink) {
+            judge(link.timestamp)?.let { (frameMs, frozen) ->
+                if (frozen) ScoutEngine.reportFrozenFrame(frameMs) else ScoutEngine.reportLongTask(frameMs)
+            }
+        }
+
+        /** The frame ending at [timestamp] (seconds): its length, and whether it froze, when it is slow. */
+        internal fun judge(timestamp: Double): Pair<Long, Boolean>? {
             val previous = lastTimestamp
-            lastTimestamp = link.timestamp
-            if (previous == 0.0) return
-            val frameMs = (link.timestamp - previous) * 1000.0
-            if (frameMs >= frozenMs) {
-                ScoutEngine.reportFrozenFrame(frameMs.toLong())
-            } else if (frameMs >= longTaskMs) {
-                ScoutEngine.reportLongTask(frameMs.toLong())
+            lastTimestamp = timestamp
+            // A frame the display link delivers before the foreground notification doesn't count either.
+            if (previous == 0.0 || paused) return null
+            val frameMs = (timestamp - previous) * 1000.0
+            return when {
+                frameMs >= frozenMs -> frameMs.toLong() to true
+                frameMs >= longTaskMs -> frameMs.toLong() to false
+                else -> null
             }
         }
     }

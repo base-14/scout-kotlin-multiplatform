@@ -150,25 +150,6 @@ static int scout_thread_count(void) {
     return count;
 }
 
-// ---- memory map: copy /proc/self/maps into a delimited block (capped) ----
-static void scout_write_maps(int fd) {
-    int mfd = open("/proc/self/maps", O_RDONLY);
-    if (mfd < 0) return;
-    ssize_t w = write(fd, "maps_begin\n", 11); (void) w;
-    char buf[4096];
-    long total = 0;
-    for (;;) {
-        ssize_t r = read(mfd, buf, sizeof(buf));
-        if (r <= 0) break;
-        if (total + r > 131072) { r = (ssize_t) (131072 - total); if (r <= 0) break; }
-        w = write(fd, buf, (size_t) r);
-        total += r;
-        if (total >= 131072) break;
-    }
-    w = write(fd, "\nmaps_end\n", 10); (void) w;
-    close(mfd);
-}
-
 // ---- crashing thread: name and tid (prctl and gettid are syscalls, async-signal-safe) ----
 static void scout_write_thread(int fd) {
     char name[17];
@@ -226,21 +207,8 @@ static void scout_scan_maps(scout_maps_line_fn fn, void *ctx) {
     close(mfd);
 }
 
-static int scout_abort_mapping_cb(const char *line, size_t len, void *ctx) {
-    static const char tag[] = "[anon:abort message]";
-    if (len < sizeof(tag) - 1 || memcmp(line + len - (sizeof(tag) - 1), tag, sizeof(tag) - 1) != 0) return 0;
-    *(uintptr_t *) ctx = scout_parse_hex(line, line + len);
-    return 1;
-}
-
-static uintptr_t scout_find_abort_mapping(void) {
-    uintptr_t found = 0;
-    scout_scan_maps(scout_abort_mapping_cb, &found);
-    return found;
-}
-
-static void scout_write_abort_message(int fd) {
-    uintptr_t base = scout_find_abort_mapping();
+// base: the start of the "[anon:abort message]" mapping, found by scout_write_maps.
+static void scout_write_abort_message(int fd, uintptr_t base) {
     if (!base) return;
     const uint64_t *magic = (const uint64_t *) base;
     if (magic[0] != SCOUT_ABORT_MAGIC1 || magic[1] != SCOUT_ABORT_MAGIC2) return;
@@ -284,54 +252,100 @@ static void scout_context_pc_lr(void *uc_void, uintptr_t *pc, uintptr_t *lr) {
 #endif
 }
 
-struct scout_map_find { int fd; uintptr_t pc; uintptr_t lr; int pc_done; int lr_done; };
+// ---- /proc/self/maps, read once: a delimited copy (capped), then the lines of the mappings
+// holding pc and lr (so the lr check doesn't depend on the capped copy), and where the abort
+// message lives. ----
+#define SCOUT_MAPS_CAP 131072
+#define SCOUT_MAP_LINE_MAX 1024
 
-static int scout_map_find_cb(const char *line, size_t len, void *ctx) {
-    struct scout_map_find *f = (struct scout_map_find *) ctx;
-    const char *dash = memchr(line, '-', len);
-    if (!dash) return 0;
-    const char *sp = memchr(dash, ' ', len - (size_t) (dash - line));
-    if (!sp) return 0;
-    uintptr_t lo = scout_parse_hex(line, dash);
-    uintptr_t hi = scout_parse_hex(dash + 1, sp);
-    const char *tags[2] = {"map_pc ", "map_lr "};
-    uintptr_t addrs[2] = {f->pc, f->lr};
-    int *done[2] = {&f->pc_done, &f->lr_done};
-    for (int k = 0; k < 2; k++) {
-        if (*done[k] || addrs[k] < lo || addrs[k] >= hi) continue;
-        *done[k] = 1;
-        ssize_t w = write(f->fd, tags[k], 7); (void) w;
-        w = write(f->fd, line, len); (void) w;
-        w = write(f->fd, "\n", 1); (void) w;
+struct scout_maps_pass {
+    int fd;
+    long copied;
+    int copy_full;
+    uintptr_t addrs[2]; // pc, lr
+    int found[2];
+    char lines[2][SCOUT_MAP_LINE_MAX];
+    size_t lens[2];
+    int want_abort;
+    uintptr_t abort_base;
+};
+
+// Static: the handler runs once (g_handling), and its stack may be a small alternate one.
+static struct scout_maps_pass g_maps_pass;
+
+static int scout_maps_pass_cb(const char *line, size_t len, void *ctx) {
+    struct scout_maps_pass *m = (struct scout_maps_pass *) ctx;
+    if (!m->copy_full) {
+        if (m->copied + (long) len + 1 > SCOUT_MAPS_CAP) {
+            m->copy_full = 1;
+        } else {
+            ssize_t w = write(m->fd, line, len); (void) w;
+            w = write(m->fd, "\n", 1); (void) w;
+            m->copied += (long) len + 1;
+        }
     }
-    return f->pc_done && f->lr_done;
+    const char *dash = memchr(line, '-', len);
+    const char *sp = dash ? memchr(dash, ' ', len - (size_t) (dash - line)) : NULL;
+    if (sp) {
+        uintptr_t lo = scout_parse_hex(line, dash);
+        uintptr_t hi = scout_parse_hex(dash + 1, sp);
+        for (int k = 0; k < 2; k++) {
+            if (m->found[k] || m->addrs[k] < lo || m->addrs[k] >= hi) continue;
+            m->found[k] = 1;
+            size_t n = len < SCOUT_MAP_LINE_MAX ? len : SCOUT_MAP_LINE_MAX;
+            memcpy(m->lines[k], line, n);
+            m->lens[k] = n;
+        }
+    }
+    static const char tag[] = "[anon:abort message]";
+    if (m->want_abort && !m->abort_base && len >= sizeof(tag) - 1 && memcmp(line + len - (sizeof(tag) - 1), tag, sizeof(tag) - 1) == 0) {
+        m->abort_base = scout_parse_hex(line, line + len);
+    }
+    // Done when the copy is full and every mapping looked for is found.
+    return m->copy_full && m->found[0] && m->found[1] && (!m->want_abort || m->abort_base);
 }
 
-static void scout_write_pc_lr_maps(int fd, void *uc) {
-    struct scout_map_find f;
-    memset(&f, 0, sizeof(f));
-    f.fd = fd;
-    scout_context_pc_lr(uc, &f.pc, &f.lr);
+// Returns the abort message mapping's start (looked for only with want_abort), or 0.
+static uintptr_t scout_write_maps(int fd, void *uc, int want_abort) {
+    struct scout_maps_pass *m = &g_maps_pass;
+    memset(m, 0, sizeof(*m));
+    m->fd = fd;
+    m->want_abort = want_abort;
+    uintptr_t pc, lr;
+    scout_context_pc_lr(uc, &pc, &lr);
     // Untag the pointer-authentication bits of lr: xpaclri (a hint, a no-op without PAC) strips
     // them from x30, the mask is the fallback (user addresses are below 2^48). A Thumb return
     // address has bit 0 set.
 #if defined(__aarch64__)
-    register uintptr_t x30 __asm__("x30") = f.lr;
+    register uintptr_t x30 __asm__("x30") = lr;
     __asm__ volatile("hint #7" : "+r"(x30));
-    f.lr = x30 & 0x0000ffffffffffffULL;
+    lr = x30 & 0x0000ffffffffffffULL;
 #elif defined(__arm__)
-    f.lr &= ~(uintptr_t) 1;
+    lr &= ~(uintptr_t) 1;
 #endif
+    m->addrs[0] = pc;
+    m->addrs[1] = lr;
+    m->found[0] = pc == 0;
+    m->found[1] = lr == 0;
+
+    ssize_t w = write(fd, "maps_begin\n", 11); (void) w;
+    scout_scan_maps(scout_maps_pass_cb, m);
+    w = write(fd, "maps_end\n", 9); (void) w;
+
     // The stripped lr, for the parser: the mask alone leaves PAC bits 39-47 on a 39-bit-VA kernel.
-    if (f.lr != 0) {
+    if (lr != 0) {
         char line[48];
-        int n = snprintf(line, sizeof(line), "lr_stripped 0x%lx\n", (unsigned long) f.lr);
-        if (n > 0) { ssize_t w = write(fd, line, (size_t) n); (void) w; }
+        int n = snprintf(line, sizeof(line), "lr_stripped 0x%lx\n", (unsigned long) lr);
+        if (n > 0) { w = write(fd, line, (size_t) n); (void) w; }
     }
-    f.pc_done = f.pc == 0;
-    f.lr_done = f.lr == 0;
-    if (f.pc_done && f.lr_done) return;
-    scout_scan_maps(scout_map_find_cb, &f);
+    const char *tags[2] = {"map_pc ", "map_lr "};
+    for (int k = 0; k < 2; k++) {
+        if (m->addrs[k] == 0 || m->lens[k] == 0) continue;
+        w = write(fd, tags[k], 7); (void) w;
+        w = write(fd, m->lines[k], m->lens[k]); (void) w;
+        w = write(fd, "\n", 1); (void) w;
+    }
+    return m->abort_base;
 }
 
 // ---- binary images (captured at install, and again after a crash report is written) ----
@@ -463,9 +477,8 @@ static void scout_handler(int sig, siginfo_t *info, void *uc) {
         struct scout_bt_state st = {fd, 0};
         _Unwind_Backtrace(scout_unwind_cb, &st);
         scout_write_thread(fd);
-        if (sig == SIGABRT) scout_write_abort_message(fd);
-        scout_write_pc_lr_maps(fd, uc);
-        scout_write_maps(fd);
+        uintptr_t abort_base = scout_write_maps(fd, uc, sig == SIGABRT);
+        if (sig == SIGABRT) scout_write_abort_message(fd, abort_base);
         close(fd);
         // Libraries loaded after install (an app's own .so usually is) are missing from the
         // install-time list, so their frames can't be symbolicated. Not async-signal-safe: it

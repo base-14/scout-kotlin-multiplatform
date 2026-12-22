@@ -69,9 +69,10 @@ object Scout {
             ScoutInstrumentation.installAll(application, created, effective, tracker)
             // Reports from an earlier enabled run wait for an enabled point when this launch starts disabled.
             created.runWhenEnabled {
-                // Each replay below deletes (or marks read) what it reports, so the reports are
-                // flushed once at the end: a launch that dies within the export interval would
-                // otherwise lose them. The NDK reports were drained at install, just before.
+                // The reports are flushed once at the end, rather than at the next export, which a
+                // launch that dies soon never reaches. Saved crash reports, hangs and exit records
+                // stay on disk (or unread) until their export succeeds (ScoutCore.replaySaved).
+                // The NDK reports were drained at install, just before.
                 var replayed = NativeCrashHandler.replayedThisLaunch.also { NativeCrashHandler.replayedThisLaunch = 0 }
                 replayed += runCatching { created.replayPendingCrashes() }.getOrDefault(0)
                 // After the crash replays: a hang the process crashed in is reported as the crash.

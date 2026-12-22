@@ -14,6 +14,14 @@ class PendingHangTest {
     }
 
     @Test
+    fun anEndedHangKeepsItsRecoveredMark() {
+        val hang = PendingHang(1_000, 9_018, "", null, "Home", 4242, 5_120, recovered = true)
+        assertEquals(hang, PendingHang.decode(hang.encode()))
+        // Saved before the mark existed: not recovered.
+        assertEquals(false, PendingHang.decode("""{"start": 1000, "seen": 6000}""")!!.recovered)
+    }
+
+    @Test
     fun optionalFieldsMayBeMissing() {
         val hang = PendingHang(1_000, 6_000, "", null, null)
         assertEquals(hang, PendingHang.decode(hang.encode()))

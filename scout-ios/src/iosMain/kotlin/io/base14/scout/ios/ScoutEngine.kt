@@ -1,6 +1,7 @@
 package io.base14.scout.ios
 
 import io.base14.scout.core.PendingEnabled
+import io.base14.scout.core.ReportIds
 import io.base14.scout.core.ScoutConfig
 import io.base14.scout.core.ScoutCore
 import io.base14.scout.core.bridge.BridgeCodec
@@ -256,6 +257,39 @@ object ScoutEngine {
     /** The screen the previous run was on when it ended (the one a crash report comes from). */
     internal fun lastPersistedScreenName(): String? = core?.lastPersistedScreenName()
 
+    /** The previous run's breadcrumbs and screen, as a crash report of it carries them. */
+    private fun previousRunAttrs(): Map<String, String> =
+        buildMap {
+            put(ScoutAttributes.BREADCRUMBS, previousBreadcrumbsJson())
+            core?.lastPersistedScreenName()?.let { put(ScoutAttributes.SCREEN_NAME, it) }
+        }
+
+    private fun contextAttrs(context: Map<String, String>): Map<String, String> =
+        context.filterKeys { it == ScoutAttributes.BREADCRUMBS || it == ScoutAttributes.SCREEN_NAME }
+
+    /**
+     * The previous run's breadcrumbs and screen for the saved crash report [id], as when it was
+     * first sent: a later launch that sends it again (see [replaySavedCrash]) has another run
+     * before it. Also under crash.last_screen.
+     */
+    internal fun crashReplayContext(id: String): Map<String, String> {
+        val c = core ?: return emptyMap()
+        return c.replayContext(id) {
+            val attrs = previousRunAttrs()
+            attrs + listOfNotNull(attrs[ScoutAttributes.SCREEN_NAME]?.let { ScoutAttributes.CRASH_LAST_SCREEN to it })
+        }
+    }
+
+    internal fun forgetCrashReplayContext(id: String) {
+        core?.forgetReplayContext(id)
+    }
+
+    /** [ScoutCore.replaySaved]: [delete] runs once the export succeeds. True when sent. */
+    internal fun replaySavedCrash(emit: () -> Unit, delete: () -> Unit): Boolean {
+        val c = core ?: return false
+        return c.replaySaved(emit, delete)
+    }
+
     private var currentScreenSpan: ScoutCore.ScoutSpan? = null
     private var currentScreenName: String? = null
     private var screenEnterNanos: Long = 0
@@ -403,13 +437,18 @@ object ScoutEngine {
 
     /**
      * [sessionAttrs] place the crash in the session it happened in (and say so), [startNanos] at
-     * the time it happened when that is known only now.
+     * the time it happened when that is known only now. [context] is what the process before
+     * this one left ([crashReplayContext]); without it, read now.
      */
-    internal fun reportNativeCrash(attributes: Map<String, String>, sessionAttrs: Map<String, Any>, startNanos: Long?) {
+    internal fun reportNativeCrash(
+        attributes: Map<String, String>,
+        sessionAttrs: Map<String, Any>,
+        startNanos: Long?,
+        context: Map<String, String>? = null,
+    ) {
         val attrs = LinkedHashMap<String, Any>(attributes)
         // The crash killed the previous session, so use that session's persisted breadcrumb trail.
-        attrs[ScoutAttributes.BREADCRUMBS] = previousBreadcrumbsJson()
-        core?.lastPersistedScreenName()?.let { attrs[ScoutAttributes.SCREEN_NAME] = it }
+        attrs.putAll(context?.let(::contextAttrs) ?: previousRunAttrs())
         attrs.putAll(sessionAttrs)
         val start = startNanos ?: epochNanos()
         core?.emit(
@@ -425,14 +464,13 @@ object ScoutEngine {
     @Deprecated("Crashes are reported as native_crash; app_crash is the KSCrash report's legacy sibling.")
     fun reportAppCrash(attributes: Map<String, String>) = emitAppCrashSibling(attributes)
 
-    internal fun emitAppCrashSibling(attributes: Map<String, String>) {
+    internal fun emitAppCrashSibling(attributes: Map<String, String>, context: Map<String, String>? = null) {
         val attrs = LinkedHashMap<String, Any>(attributes)
         attrs[ScoutAttributes.ERROR_ID] = randomUuidString()
         attrs[ScoutAttributes.ERROR_HANDLED] = "false"
         attrs[ScoutAttributes.ERROR_HANDLING] = "unhandled"
         attrs[ScoutAttributes.ERROR_SOURCE_TYPE] = "ios"
-        attrs[ScoutAttributes.BREADCRUMBS] = previousBreadcrumbsJson()
-        core?.lastPersistedScreenName()?.let { attrs[ScoutAttributes.SCREEN_NAME] = it }
+        attrs.putAll(context?.let(::contextAttrs) ?: previousRunAttrs())
         core?.emit(
             name = ScoutSpans.APP_CRASH,
             attributes = attrs,
@@ -488,21 +526,51 @@ object ScoutEngine {
 
     /** SDK-internal (see [hangStarted]): the main thread answered again after [durationMs]. */
     fun hangEnded(durationMs: Long) {
+        val c = core ?: return
         val hang: PendingHang
+        val ended: PendingHang
         hangLock.lock()
         try {
             hang = pendingHang ?: return
             pendingHang = null
+            ended = hang.copy(lastSeenMillis = hang.startMillis + maxOf(durationMs, hang.durationMs), recovered = true)
+            // Kept, marked recovered, until its report is out: a process that dies first leaves
+            // it to the next launch.
+            val kept = PendingHang.decodeList(hangStore.getString(PendingHang.PREVIOUS_KEY)) + ended
+            hangStore.putStringDurable(PendingHang.PREVIOUS_KEY, PendingHang.encodeList(kept))
             hangStore.remove(PendingHang.SEEN_KEY)
             hangStore.removeDurable(PendingHang.STORE_KEY)
         } finally {
             hangLock.unlock()
         }
-        val ended = hang.copy(lastSeenMillis = hang.startMillis + maxOf(durationMs, hang.durationMs))
-        emitWatchdogHang(ended, nextLaunch = false, sessionAttrs = emptyMap(), breadcrumbs = breadcrumbsJson())
+        c.replaySaved(
+            emit = { emitWatchdogHang(ended, nextLaunch = false, sessionAttrs = emptyMap(), breadcrumbs = breadcrumbsJson()) },
+            delete = { forgetHang(ended) },
+        )
         // Over: a later death of this process is not this hang's.
-        core?.markInProcessHangRecovered()
+        c.markInProcessHangRecovered()
     }
+
+    /** [hang] was reported (or never will be): no later launch reports it. */
+    private fun forgetHang(hang: PendingHang) {
+        hangLock.lock()
+        try {
+            val kept = PendingHang.decodeList(hangStore.getString(PendingHang.PREVIOUS_KEY))
+            val rest = kept.filterNot { it.pid == hang.pid && it.startMillis == hang.startMillis }
+            if (rest.size == kept.size) return
+            if (rest.isEmpty()) {
+                hangStore.removeDurable(PendingHang.PREVIOUS_KEY)
+            } else {
+                hangStore.putStringDurable(PendingHang.PREVIOUS_KEY, PendingHang.encodeList(rest))
+            }
+        } finally {
+            hangLock.unlock()
+        }
+        core?.forgetReplayContext(hangReportId(hang))
+    }
+
+    private fun hangReportId(hang: PendingHang): String =
+        ReportIds.of("anr", core?.identity?.anonymousId ?: "", hang.pid?.toString() ?: "", hang.startMillis.toString())
 
     /**
      * Moves the hang the previous run was in when it ended to the hangs still to report, before
@@ -521,17 +589,31 @@ object ScoutEngine {
         return all
     }
 
-    /** Hangs earlier runs didn't survive: each reported in the session it happened in. */
+    /**
+     * Hangs earlier runs didn't get out: each reported in the session it happened in, and kept
+     * until its report is exported, so a launch that dies first leaves it to the next (which
+     * sends it under the same anr.report_id).
+     */
     private fun reportUnfinishedHangs(hangs: List<PendingHang>) {
         val c = core ?: return
         for (hang in hangs) {
-            if (occurredWhileDisabled(hang.startMillis)) continue
-            // The hang explains its process's death: no app_unclean_exit for it as well. Here,
-            // before the unclean-exit check, as the record flushAfterInProcessAnr keeps comes later.
-            c.noteDeathReported(hang.lastSeenMillis)
-            emitWatchdogHang(hang, nextLaunch = true, sessionAttrs = c.sessionAttrsAt(hang.startMillis), breadcrumbs = previousBreadcrumbsJson())
+            if (occurredWhileDisabled(hang.startMillis)) {
+                forgetHang(hang)
+                continue
+            }
+            // A hang the process died in explains its death: no app_unclean_exit for it as well.
+            // Here, before the unclean-exit check, as the record flushAfterInProcessAnr keeps
+            // comes later. One that ended doesn't.
+            if (!hang.recovered) c.noteDeathReported(hang.lastSeenMillis)
+            // The breadcrumbs of the run before the first launch that sent it.
+            val breadcrumbs =
+                c.replayContext(hangReportId(hang)) { mapOf(ScoutAttributes.BREADCRUMBS to previousBreadcrumbsJson()) }[ScoutAttributes.BREADCRUMBS]
+                    ?: previousBreadcrumbsJson()
+            c.replaySaved(
+                emit = { emitWatchdogHang(hang, nextLaunch = true, sessionAttrs = c.sessionAttrsAt(hang.startMillis), breadcrumbs = breadcrumbs) },
+                delete = { forgetHang(hang) },
+            )
         }
-        hangStore.removeDurable(PendingHang.PREVIOUS_KEY)
     }
 
     private fun emitWatchdogHang(
@@ -544,9 +626,12 @@ object ScoutEngine {
         val attrs = anrAttributes(hang.durationMs, hang.stack, "watchdog")
         hang.binaryImagesJson?.let { attrs[ScoutAttributes.ANR_BINARY_IMAGES_JSON] = it }
         // Named as scout-react sends them. Not recovered: the app ended while hung, and the
-        // duration runs to when it was last seen hung; sent on a later launch.
-        attrs["anr.recovered"] = (!nextLaunch).toString()
+        // duration runs to when it was last seen hung; sent on a later launch. A hang that ended
+        // but whose report wasn't out before the app ended is sent on a later launch, recovered.
+        attrs["anr.recovered"] = (!nextLaunch || hang.recovered).toString()
         if (nextLaunch) attrs["anr.delivery"] = "next_launch"
+        // The same on every launch that sends this hang.
+        attrs["anr.report_id"] = hangReportId(hang)
         hang.detectionMs?.let { attrs["anr.detection_ms"] = it }
         attrs[ScoutAttributes.BREADCRUMBS] = breadcrumbs
         hang.screenName?.let { attrs[ScoutAttributes.SCREEN_NAME] = it }
