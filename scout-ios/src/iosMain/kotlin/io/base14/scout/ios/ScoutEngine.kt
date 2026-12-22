@@ -283,7 +283,7 @@ object ScoutEngine {
         core?.forgetReplayContext(id)
     }
 
-    /** [ScoutCore.replaySaved]: [delete] runs once a flush confirms the export. True when sent. */
+    /** [ScoutCore.replaySaved]: [delete] runs once the export succeeds. True when sent. */
     internal fun replaySavedCrash(emit: () -> Unit, delete: () -> Unit): Boolean {
         val c = core ?: return false
         return c.replaySaved(emit, delete)

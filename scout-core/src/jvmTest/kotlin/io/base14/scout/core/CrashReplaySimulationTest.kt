@@ -108,45 +108,34 @@ class CrashReplaySimulationTest {
         )
 
     @Test
-    fun replayedCrashStaysSavedUntilAFlushConfirmsItsExport() {
+    fun replayedCrashStaysSavedUntilItsExportSucceeds() {
         val store = InMemoryKeyValueStore()
         persistBoom(store, "kept")
+        val savedId = pendingDir.listFiles()!!.single().name.removeSuffix(".json")
 
-        // This launch replays the report, then dies before any flush confirms the export.
+        // This launch replays the report, then dies before any export.
         assertEquals(1, launch(store, exportIntervalSeconds = 60).replayPendingCrashes())
-        assertEquals(1, pendingReports(), "nothing confirmed the export yet")
+        assertEquals(1, pendingReports(), "nothing was exported yet")
 
-        // The next launch sends it again, under the same id; its flush confirms it.
+        // The next launch sends it again, under the id it was saved with, and deletes it once out.
         val next = launch(store)
         assertEquals(1, next.replayPendingCrashes())
         next.forceFlush()
         sink.awaitSpan("kept", "native_crash")
         awaitNoPendingReports()
-        val sent = sink.spans("kept", "native_crash")
-        assertEquals(1, sent.size, "the launch that died sent nothing")
-        assertEquals(sent.single()[ScoutAttributes.ERROR_ID], sent.single()["crash.report_id"])
+        val sent = sink.span("kept", "native_crash")
+        assertEquals(savedId, sent["crash.report_id"])
+        assertEquals(savedId, sent[ScoutAttributes.ERROR_ID])
         assertEquals(0, launch(store).replayPendingCrashes())
     }
 
     @Test
-    fun aReportSentAgainKeepsItsId() {
+    fun thePeriodicExportAlsoConfirmsAReplay() {
         val store = InMemoryKeyValueStore()
-        persistBoom(store, "again")
-
-        // Sent by the periodic export, but the launch died before its flush confirmed it.
-        val first = launch(store)
-        first.replayPendingCrashes()
-        sink.awaitSpan("again", "native_crash")
-        assertEquals(1, pendingReports())
-
-        val next = launch(store)
-        next.replayPendingCrashes()
-        next.forceFlush()
+        persistBoom(store, "periodic")
+        launch(store).replayPendingCrashes()
+        sink.awaitSpan("periodic", "native_crash")
         awaitNoPendingReports()
-        val ids = sink.spans("again", "native_crash").map { it["crash.report_id"] }
-        assertEquals(2, ids.size)
-        assertEquals(1, ids.toSet().size, "both copies carry one report id: $ids")
-        assertEquals(ids.first(), sink.spans("again", "native_crash").first()[ScoutAttributes.ERROR_ID])
     }
 
     @Test
@@ -174,22 +163,32 @@ class CrashReplaySimulationTest {
         persistBoom(store, "dropped")
         val scout = launch(store, beforeSend = { name, _ -> name != "native_crash" })
         assertEquals(1, scout.replayPendingCrashes())
-        assertEquals(0, pendingReports(), "nothing will be sent, so nothing waits for a flush")
+        assertEquals(0, pendingReports(), "nothing will be sent, so nothing waits for an export")
     }
 
     @Test
-    fun replaySavedDeletesOnlyWhatTheConfirmingFlushCovers() {
+    fun aReplayIsDeletedOnceAllItsSpansAreOut() {
         val store = InMemoryKeyValueStore()
         val scout = launch(store, exportIntervalSeconds = 60)
         val deleted = java.util.concurrent.CopyOnWriteArrayList<String>()
-        assertTrue(scout.replaySaved(emit = { scout.emit("native_crash", mapOf("marker" to "a")) }, delete = { deleted += "a" }))
+        val sent =
+            scout.replaySaved(
+                emit = {
+                    scout.emit("native_crash", mapOf("marker" to "pair"))
+                    scout.emit("app_crash", mapOf("marker" to "pair"))
+                },
+                delete = { deleted += "pair" },
+            )
+        assertTrue(sent)
         assertFalse(scout.replaySaved(emit = {}, delete = { deleted += "unsent" }))
+        // Spans another thread emits meanwhile don't belong to a replay.
+        scout.emit("screen_view", mapOf("marker" to "other"))
         assertEquals(listOf("unsent"), deleted.toList())
         scout.forceFlush()
-        sink.awaitSpan("a", "native_crash")
+        sink.awaitSpan("pair", "app_crash")
         val deadline = System.currentTimeMillis() + 10_000
-        while ("a" !in deleted && System.currentTimeMillis() < deadline) Thread.sleep(20)
-        assertEquals(listOf("unsent", "a"), deleted.toList())
+        while ("pair" !in deleted && System.currentTimeMillis() < deadline) Thread.sleep(20)
+        assertEquals(listOf("unsent", "pair"), deleted.toList())
     }
 
     @Test

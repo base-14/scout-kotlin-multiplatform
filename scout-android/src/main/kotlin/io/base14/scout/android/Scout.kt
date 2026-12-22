@@ -70,8 +70,8 @@ object Scout {
             // Reports from an earlier enabled run wait for an enabled point when this launch starts disabled.
             created.runWhenEnabled {
                 // The reports are flushed once at the end, rather than at the next export, which a
-                // launch that dies soon never reaches. Saved crash reports stay on disk until that
-                // flush confirms them (ScoutCore.replaySaved); the hang and exit-info replays mark
+                // launch that dies soon never reaches. Saved crash reports stay on disk until their
+                // export succeeds (ScoutCore.replaySaved); the hang and exit-info replays mark
                 // theirs read now. The NDK reports were drained at install, just before.
                 var replayed = NativeCrashHandler.replayedThisLaunch.also { NativeCrashHandler.replayedThisLaunch = 0 }
                 replayed += runCatching { created.replayPendingCrashes() }.getOrDefault(0)

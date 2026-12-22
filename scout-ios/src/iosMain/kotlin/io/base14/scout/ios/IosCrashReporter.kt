@@ -52,9 +52,9 @@ internal object IosCrashReporter {
     }
 
     /**
-     * Each report stays in KSCrash's store until a flush confirms its export
-     * ([ScoutCore.replaySaved]), so a launch that dies first leaves it for the next, which sends
-     * it again under the same crash.report_id (KSCrash's id).
+     * Each report stays in KSCrash's store until its export succeeds ([ScoutCore.replaySaved]),
+     * so a launch that dies first leaves it for the next, which sends it again under the same
+     * crash.report_id (KSCrash's id).
      */
     fun drainPending() {
         val store = KSCrashReportStore.defaultStoreWithError(null) ?: return
@@ -120,7 +120,7 @@ internal object IosCrashReporter {
             }
         }
         // Sent at once rather than at the next export (30 s by default), which a relaunched app
-        // that dies again soon never reaches. The flush deletes the reports it confirms.
+        // that dies again soon never reaches.
         if (reported > 0) ScoutEngine.flushNow()
     }
 

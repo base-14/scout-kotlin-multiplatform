@@ -37,8 +37,8 @@ internal class NativeCrashHandler(private val app: Application, private val core
             val slot = file.name.removePrefix(PENDING_CRASH)
             runCatching { drainPrevious(file, File(app.cacheDir, "$PENDING_IMAGES$slot")) }
         }
-        // Counted for the one flush at the end of startup (see Scout.initialize), which deletes
-        // the report files once it confirms their export.
+        // Counted for the one flush at the end of startup (see Scout.initialize). The report
+        // files are deleted once their export succeeds (ScoutCore.replaySaved).
         replayedThisLaunch += pending.size
     }
 

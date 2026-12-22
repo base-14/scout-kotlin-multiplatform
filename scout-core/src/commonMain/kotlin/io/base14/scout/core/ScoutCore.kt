@@ -41,6 +41,7 @@ import io.opentelemetry.kotlin.tracing.Span
 import io.opentelemetry.kotlin.tracing.SpanKind
 import io.opentelemetry.kotlin.tracing.StatusData
 import io.opentelemetry.kotlin.tracing.Tracer
+import io.opentelemetry.kotlin.tracing.data.SpanData
 import io.opentelemetry.kotlin.tracing.export.SpanProcessor
 import io.opentelemetry.kotlin.tracing.export.batchSpanProcessor
 import io.opentelemetry.kotlin.tracing.export.persistingSpanProcessor
@@ -166,7 +167,7 @@ class ScoutCore(
                         config.effectiveMaxRetries,
                         exportAllowed = { exportOpen },
                         onExported = { ok -> runCatching { countSpanExport(ok) } },
-                    )
+                    ).also { it.onSpansExported = ::replaySpansExported }
                 val dir = offlineDir
                 val processor = if (config.offlineBufferEnabled && dir != null) {
                     persistingSpanProcessor(
@@ -441,28 +442,20 @@ class ScoutCore(
             lastHangRecoveredAt = null
         }
         flushScope.launch {
-            val before = spanExportCounts()
+            val (okBefore, failedBefore) = spanExportCounts()
             runCatching { spanProcessor?.forceFlush() }
-            if (exportedSince(before)) {
+            // The processor's flush result doesn't say whether the upload worked; the exporter does.
+            val (okAfter, failedAfter) = spanExportCounts()
+            val delivered =
+                if (offlineBuffered) {
+                    okAfter > okBefore || failedAfter > failedBefore
+                } else {
+                    okAfter > okBefore && failedAfter == failedBefore
+                }
+            if (delivered) {
                 recordInProcessHang(InProcessHangs.Hang(startMillis, durationMs, pid))
                 runCatching { onDelivered() }
             }
-        }
-    }
-
-    /**
-     * After a span processor flush: true when the spans it was given are out, read from the
-     * exporter's counts at [before] (the processor's flush result doesn't say whether the upload
-     * worked). Without the offline buffer every export since then must have succeeded; with it, a
-     * failed one leaves its spans on disk for a retry, so any export will do.
-     */
-    private fun exportedSince(before: Pair<Long, Long>): Boolean {
-        val (okBefore, failedBefore) = before
-        val (okAfter, failedAfter) = spanExportCounts()
-        return if (offlineBuffered) {
-            okAfter > okBefore || failedAfter > failedBefore
-        } else {
-            okAfter > okBefore && failedAfter == failedBefore
         }
     }
 
@@ -762,19 +755,8 @@ class ScoutCore(
 
     fun forceFlush() {
         if (!isEnabled) return
-        // Taken now, so they cover exactly the reports emitted before this flush.
-        val replays = replayLock.withLock {
-            val taken = replayedSince?.let { it to ArrayList(replayDeletes) }
-            replayedSince = null
-            replayDeletes.clear()
-            taken
-        }
         flushScope.launch {
             runCatching { spanProcessor?.forceFlush() }
-            // Not confirmed: the saved copies stay for the next launch, which sends them again.
-            if (replays != null && exportedSince(replays.first)) {
-                for (delete in replays.second) runCatching { delete() }
-            }
             runCatching { logProcessor?.forceFlush() }
         }
         runCatching { metricEmitter.flush() }
@@ -986,8 +968,9 @@ class ScoutCore(
             for ((k, v) in all) putAny(k, v)
         }
         span.setStatus(status)
+        // Before it ends: from then on, an export may carry it.
+        if (replaying.get()) replayEmitting(span.spanContext.spanId)
         span.end(endNanos)
-        replayEmitted.set(true)
         sessionManager.touch()
     }
 
@@ -1326,8 +1309,8 @@ class ScoutCore(
 
     /**
      * As [replayPendingCrash]; how many crash reports it found to replay. Each report stays on
-     * disk until a flush confirms its export ([replaySaved]), so a launch that dies first leaves
-     * it to the next. A report this process already replayed isn't replayed again.
+     * disk until its export succeeds ([replaySaved]), so a launch that dies first leaves it to
+     * the next. A report this process already replayed isn't replayed again.
      */
     fun replayPendingCrashes(): Int {
         if (!isEnabled) return 0
@@ -1393,21 +1376,32 @@ class ScoutCore(
         persistMillis?.let { markCrashReported(it) }
     }
 
+    /** A saved report being replayed: its spans not yet exported, and how to delete its copy. */
+    private class Replay(val delete: () -> Unit) {
+        val unconfirmed = HashSet<String>()
+        var emitted = false
+        var registered = false
+        var failed = false
+    }
+
     private val replayLock = ScoutLock()
 
-    /** The exporter's counts before the first report replayed since the last [forceFlush]. */
-    private var replayedSince: Pair<Long, Long>? = null
-    private val replayDeletes = ArrayList<() -> Unit>()
+    /** One replay emits at a time, so [replayEmitting] knows whose span it is. */
+    private val replayEmitLock = ScoutLock()
+    private val replaying = ThreadFlag()
+    private var currentReplay: Replay? = null
 
-    /** Set by every span emitted on this thread; read by [replaySaved]. */
-    private val replayEmitted = ThreadFlag()
+    /** The spans of replays not yet exported, by span id. */
+    private val replaysBySpan = HashMap<String, Replay>()
 
     /**
      * Replays one report an earlier process saved, such as the crash it died in. [emit] sends it
-     * and [delete] removes the saved copy. [delete] runs only once a [forceFlush] confirms the
-     * export, so a launch that dies before then leaves the report for the next launch, which
-     * sends it again; the report should carry an id that stays the same, so the copies can be
-     * told apart from two crashes. A report [emit] doesn't send (sampled out, dropped by
+     * and [delete] removes the saved copy, once every span [emit] sent has been exported (any
+     * export: the periodic one or a flush). A launch that dies before then leaves the report for
+     * the next launch, which sends it again: the report should carry an id that stays the same,
+     * so a copy whose export went out just before the process died can be told from a second
+     * crash. After a failed export it is kept for the next launch too, unless the offline buffer
+     * holds the spans for a retry. A report [emit] doesn't send (sampled out, dropped by
      * `beforeSend`, from a disabled stretch) is deleted now. True when it was sent.
      */
     @HiddenFromObjC
@@ -1415,17 +1409,51 @@ class ScoutCore(
         emit: () -> Unit,
         delete: () -> Unit,
     ): Boolean {
-        replayLock.withLock { if (replayedSince == null) replayedSince = spanExportCounts() }
-        replayEmitted.set(false)
-        runCatching { emit() }
-        val sent = replayEmitted.get()
-        replayEmitted.set(false)
-        if (sent) {
-            replayLock.withLock { replayDeletes.add(delete) }
-        } else {
-            runCatching { delete() }
+        val replay = Replay(delete)
+        replayEmitLock.withLock {
+            currentReplay = replay
+            replaying.set(true)
+            try {
+                runCatching { emit() }
+            } finally {
+                replaying.set(false)
+                currentReplay = null
+            }
         }
-        return sent
+        val deleteNow = replayLock.withLock {
+            replay.registered = true
+            !replay.emitted || (replay.unconfirmed.isEmpty() && !replay.failed)
+        }
+        if (deleteNow) runCatching { delete() }
+        return replay.emitted
+    }
+
+    private fun replayEmitting(spanId: String) {
+        val replay = currentReplay ?: return
+        replayLock.withLock {
+            replay.emitted = true
+            replay.unconfirmed.add(spanId)
+            replaysBySpan[spanId] = replay
+        }
+    }
+
+    /** Told by the span exporter about each upload. */
+    private fun replaySpansExported(
+        spans: List<SpanData>,
+        ok: Boolean,
+    ) {
+        val done = ArrayList<Replay>()
+        replayLock.withLock {
+            if (replaysBySpan.isEmpty()) return@withLock
+            for (span in spans) {
+                val replay = replaysBySpan.remove(span.spanContext.spanId) ?: continue
+                replay.unconfirmed.remove(span.spanContext.spanId)
+                // With the offline buffer a failed upload stays on disk and is retried.
+                if (!ok && !offlineBuffered) replay.failed = true
+                if (replay.registered && replay.unconfirmed.isEmpty() && !replay.failed) done.add(replay)
+            }
+        }
+        for (replay in done) runCatching { replay.delete() }
     }
 
     /**
