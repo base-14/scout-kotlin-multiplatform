@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
@@ -16,8 +17,9 @@ import kotlinx.serialization.json.put
  * watchdog or the user kills it) is reported on a later launch, up to when it was last seen.
  *
  * Stored under three keys: [STORE_KEY] holds the hang, written once; [SEEN_KEY] when it was
- * last seen hung (`<start>:<seen>`), rewritten every poll; [PREVIOUS_KEY] the hangs earlier runs
- * didn't survive, kept until they are reported (a launch can start disabled and never report).
+ * last seen hung (`<start>:<seen>`), rewritten every poll; [PREVIOUS_KEY] the hangs not yet
+ * reported: those earlier runs didn't survive, and ended ones ([recovered]) whose report isn't
+ * exported yet. Each is kept until its report is out (a launch can also start disabled).
  */
 internal data class PendingHang(
     /** When the main thread last answered before the hang, epoch milliseconds. */
@@ -31,6 +33,8 @@ internal data class PendingHang(
     val pid: Int? = null,
     /** How long it had lasted when the watchdog saw it (its threshold plus up to one poll). */
     val detectionMs: Long? = null,
+    /** It ended (the main thread answered); kept only until its report is exported. */
+    val recovered: Boolean = false,
 ) {
     val durationMs: Long get() = lastSeenMillis - startMillis
 
@@ -56,6 +60,7 @@ internal data class PendingHang(
             screenName?.let { put("screen", it) }
             pid?.let { put("pid", it) }
             detectionMs?.let { put("detected", it) }
+            if (recovered) put("recovered", true)
         }
 
     companion object {
@@ -84,7 +89,8 @@ internal data class PendingHang(
             val seen = long("seen") ?: return null
             if (seen < start) return null
             val pid = (obj["pid"] as? JsonPrimitive)?.intOrNull
-            return PendingHang(start, seen, text("stack") ?: "", text("images"), text("screen"), pid, long("detected"))
+            val recovered = (obj["recovered"] as? JsonPrimitive)?.booleanOrNull ?: false
+            return PendingHang(start, seen, text("stack") ?: "", text("images"), text("screen"), pid, long("detected"), recovered)
         }
     }
 }

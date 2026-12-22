@@ -38,6 +38,15 @@ internal class HangLedger(
             hang: UnfinishedHang,
             onDelivered: () -> Unit,
         )
+
+        /**
+         * Sends a hang an earlier process left, as [emit] with live = false; [delete] once its
+         * span is exported (ScoutCore.replaySaved), at once if nothing was sent.
+         */
+        fun replay(
+            hang: UnfinishedHang,
+            delete: () -> Unit,
+        )
     }
 
     private val lock = Any()
@@ -130,27 +139,43 @@ internal class HangLedger(
     /**
      * Reports what [takeUnfinished] found, each in the session it happened in. Run after the
      * crash replays (a crash during a hang is that process's death, reported once, as the crash)
-     * and before exit info (which skips the OS's ANR record of a hang reported here). The number
-     * of reports sent.
+     * and before exit info (which skips the OS's ANR record of a hang reported here). Each hang
+     * stays on disk until its span is exported, so a launch that dies first leaves it to the next,
+     * which sends it again under the same anr.report_id. The number of reports sent.
      */
     fun replay(): Int {
         if (!persist) return 0
         val hangs = synchronized(lock) { toReplay.also { toReplay = emptyList() } }
         var sent = 0
         for (hang in hangs) {
-            if (sink.occurredWhileDisabled(hang.startMillis)) continue
+            if (sink.occurredWhileDisabled(hang.startMillis)) {
+                forget(hang)
+                continue
+            }
             if (!hang.recovered) {
                 // Last seen up to one write interval (and a poll) before the process died.
-                if (sink.crashReportedBetween(hang.startMillis, hang.lastSeenMillis + SEEN_WRITE_INTERVAL_MS + DEATH_SLACK_MS)) continue
+                if (sink.crashReportedBetween(hang.startMillis, hang.lastSeenMillis + SEEN_WRITE_INTERVAL_MS + DEATH_SLACK_MS)) {
+                    forget(hang)
+                    continue
+                }
                 // The hang explains its process's death: no app_unclean_exit for it.
                 sink.noteDeathReported(hang.lastSeenMillis)
             }
             synchronized(lock) { replayed.add(hang) }
-            sink.emit(hang, live = false)
+            sink.replay(hang) { forget(hang) }
             sent++
         }
-        store.removeDurable(KEY_UNFINISHED)
         return sent
+    }
+
+    /** [hang] was reported (or never will be): no later launch replays it. */
+    private fun forget(hang: UnfinishedHang) {
+        synchronized(lock) {
+            val kept = UnfinishedHang.decodeList(store.getString(KEY_UNFINISHED))
+            val rest = kept.filterNot { it.pid == hang.pid && it.startMillis == hang.startMillis }
+            if (rest.size == kept.size) return
+            if (rest.isEmpty()) store.removeDurable(KEY_UNFINISHED) else store.putStringDurable(KEY_UNFINISHED, UnfinishedHang.encodeList(rest))
+        }
     }
 
     /**
