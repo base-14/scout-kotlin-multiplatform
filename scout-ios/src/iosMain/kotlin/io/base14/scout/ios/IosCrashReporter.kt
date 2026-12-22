@@ -284,13 +284,23 @@ internal object IosCrashReporter {
         return out.ifEmpty { null }
     }
 
-    private fun formatStack(frames: JsonArray): String =
-        frames.filterIsInstance<JsonObject>().joinToString("\n") { frame ->
+    /**
+     * One line per frame. KSCrash's second frame is the link register, which is a caller only when
+     * the crash is in a function that called nothing yet. When the crash is at the instruction a
+     * call returned to (a Swift trap, right after the call that printed its message) it is the
+     * first frame's address again, and is left out; the frame-pointer walk after it finds the caller.
+     */
+    internal fun formatStack(frames: JsonArray): String {
+        val objs = frames.filterIsInstance<JsonObject>()
+        fun addr(frame: JsonObject) = (frame["instruction_addr"] as? JsonPrimitive)?.longOrNull ?: 0L
+        val shown = if (objs.size > 1 && addr(objs[0]) != 0L && addr(objs[0]) == addr(objs[1])) objs.filterIndexed { i, _ -> i != 1 } else objs
+        return shown.joinToString("\n") { frame ->
             val symbol = frame.prim("symbol_name") ?: "??"
-            val addr = (frame["instruction_addr"] as? JsonPrimitive)?.longOrNull ?: 0L
+            val addr = addr(frame)
             val obj = frame.prim("object_name") ?: "??"
             val symAddr = (frame["symbol_addr"] as? JsonPrimitive)?.longOrNull ?: 0L
             val delta = if (addr >= symAddr) addr - symAddr else 0L
             "$obj 0x${addr.toString(16)} $symbol + $delta"
         }
+    }
 }
