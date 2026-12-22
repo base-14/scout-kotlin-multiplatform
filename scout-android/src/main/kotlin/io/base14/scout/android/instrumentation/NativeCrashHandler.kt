@@ -1,6 +1,8 @@
 package io.base14.scout.android.instrumentation
 
 import android.app.Application
+import android.os.Build
+import android.system.Os
 import io.base14.scout.android.internal.CurrentScreen
 import io.base14.scout.core.ScoutCore
 import io.base14.scout.core.platform.epochMillis
@@ -44,7 +46,7 @@ internal class NativeCrashHandler(private val app: Application, private val core
         pendingCrashFile: File,
         pendingImagesFile: File,
     ) {
-        val crashedAt = pendingCrashFile.lastModified()
+        val crashedAt = modifiedMillis(pendingCrashFile)
         if (core.occurredWhileDisabled(crashedAt)) {
             // Written by a crash while RUM was disabled: never reported.
             runCatching { pendingCrashFile.delete() }
@@ -130,6 +132,17 @@ internal class NativeCrashHandler(private val app: Application, private val core
         // Exit info finds this death already reported, whether the OS recorded it as a native
         // crash or, as it can when the handler re-raises the signal, as a JVM crash.
         core.markCrashReported(crashedAt.takeIf { it > 0 } ?: epochMillis())
+    }
+
+    /**
+     * When the signal handler wrote [file], in milliseconds. File.lastModified has only whole
+     * seconds on some Android versions (Android 10 among them); stat's st_mtim has the rest.
+     */
+    private fun modifiedMillis(file: File): Long {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            runCatching { Os.stat(file.path).st_mtim }.getOrNull()?.let { return it.tv_sec * 1_000L + it.tv_nsec / 1_000_000L }
+        }
+        return file.lastModified()
     }
 
     private fun statusText(abortMessage: String): String =
